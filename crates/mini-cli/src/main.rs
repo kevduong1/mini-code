@@ -1,15 +1,90 @@
-//! mini-code CLI. (WP9 — wired by the integrator after all packages land.)
-//!
-//! - clap flags: --profile, --model, --base-url, --api-key-env, --mode,
-//!   --yolo, --prompt/-p (headless one-shot), --config, --no-index.
-//! - figment layering: defaults -> ~/.config/mini-code/config.toml ->
-//!   ./.mini-code.toml -> MINI_CODE_* env -> flags.
-//! - wiring.rs: THE registration site (provider, tools, search index,
-//!   modes, policies, strategies, extractors).
-//! - tracing to a file (the TUI owns the terminal).
-//! - -p: run_to_completion, print final text, exit 0/1.
+//! mini-code: a coding agent harness tuned for small models.
 
-fn main() {
-    eprintln!("mini-code: not wired yet (WP9)");
-    std::process::exit(2);
+mod cli;
+mod config_load;
+mod logging;
+mod wiring;
+
+use clap::Parser;
+use mini_core::TurnEndReason;
+use tokio_util::sync::CancellationToken;
+
+fn main() -> anyhow::Result<()> {
+    let cli = cli::Cli::parse();
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(run(cli))
+}
+
+async fn run(cli: cli::Cli) -> anyhow::Result<()> {
+    let cache = config_load::cache_dir();
+    let log_path = logging::init(cache.clone())?;
+    if let Some(p) = &log_path {
+        tracing::info!("mini-code starting; logging to {}", p.display());
+    }
+
+    let cfg = config_load::load(&cli)?;
+    let profile = config_load::resolve_profile(&cfg, &cli)?;
+    tracing::info!(model = %profile.model, base_url = %profile.base_url, "profile resolved");
+
+    let opts = wiring::WiringOptions {
+        initial_mode: cli
+            .mode
+            .clone()
+            .or_else(|| cfg.mode.clone())
+            .unwrap_or_else(|| "build".to_string()),
+        strategy: cli
+            .strategy
+            .clone()
+            .or_else(|| cfg.subagent_strategy.clone())
+            .unwrap_or_else(|| "one_shot".to_string()),
+        // Headless runs cannot answer approval prompts — auto-approve there.
+        yolo: cli.yolo || cli.prompt.is_some(),
+        no_index: cli.no_index,
+        cache_dir: cache,
+    };
+    let session = wiring::build_session(&cfg, profile, opts)?;
+
+    let result = match &cli.prompt {
+        Some(prompt) => headless(&session, prompt.clone()).await,
+        None => mini_tui::run(session.handle.clone(), mini_tui::TuiOptions {
+            modes: session.modes.clone(),
+        })
+        .await
+        .map_err(Into::into),
+    };
+
+    // Orderly teardown on every path.
+    if let Some(search) = &session.search {
+        search.shutdown();
+    }
+    let _ = session.handle.shutdown().await;
+    result
+}
+
+/// One-shot mode: run a single turn, print the final answer to stdout,
+/// exit 0 on success / 1 otherwise. This is also the embeddability smoke
+/// test — it drives the agent purely through the public handle.
+async fn headless(session: &wiring::Session, prompt: String) -> anyhow::Result<()> {
+    let cancel = CancellationToken::new();
+    let ctrl_c = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            ctrl_c.cancel();
+        }
+    });
+
+    let outcome = session.handle.run_to_completion(prompt, cancel).await?;
+    println!("{}", outcome.final_text);
+    tracing::info!(
+        prompt_tokens = outcome.usage.prompt_tokens,
+        completion_tokens = outcome.usage.completion_tokens,
+        reason = ?outcome.reason,
+        "headless turn finished"
+    );
+    match outcome.reason {
+        TurnEndReason::Completed => Ok(()),
+        other => {
+            anyhow::bail!("turn ended with {other:?}");
+        }
+    }
 }

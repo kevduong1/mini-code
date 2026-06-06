@@ -99,6 +99,9 @@ impl SessionSnapshot {
     /// Fold one event into the snapshot. `seq` must be the event's stamp.
     pub fn apply(&mut self, seq: u64, event: &AgentEvent) {
         self.seq = seq;
+        // The wildcard arm is unreachable today but required tomorrow:
+        // AgentEvent is #[non_exhaustive] and gains variants additively.
+        #[allow(unreachable_patterns)]
         match event {
             AgentEvent::SessionReady { model, mode, cwd } => {
                 self.model = model.clone();
