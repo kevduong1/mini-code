@@ -1,19 +1,20 @@
-//! OpenAI-compatible provider. (WP3)
+//! OpenAI-compatible provider: reqwest + eventsource-stream + the
+//! quirk-hardened normalization from docs/ARCHITECTURE.md §5 and
+//! docs/research/openai-compat.md.
 //!
-//! See docs/ARCHITECTURE.md §5 and docs/research/openai-compat.md for the
-//! quirk table this crate must implement:
-//! - `wire.rs`: serde request/chunk structs, every field `Option` +
-//!   `#[serde(default)]`, `arguments` as string-or-object, mid-stream
-//!   `error` objects, `reasoning_content` + `reasoning` alias.
-//! - `stream.rs`: reqwest bytes stream -> eventsource-stream ->
-//!   `StreamDelta`, inline `<think>` splitting, `[DONE]`/EOF handling,
+//! - `wire.rs`: serde request/chunk structs. Every response field is
+//!   `Option` + `#[serde(default)]`, `arguments` is accepted as string OR
+//!   object, `reasoning_content` carries the `reasoning` alias, and a
+//!   top-level `error` object can arrive mid-stream over HTTP 200.
+//! - `stream.rs`: bytes stream -> eventsource-stream -> `StreamDelta`.
+//!   Stateful inline `<think>` splitting, `[DONE]`/EOF tolerance,
 //!   finish_reason mapping ("tool" -> ToolCalls; "stop" with accumulated
 //!   calls is still a tool turn — the LOOP decides, the provider just
 //!   reports), usage chunks with empty choices.
-//! - `client.rs`: POST {base_url}/chat/completions, auth header when a key
-//!   resolves, `stream_options: {"include_usage": true}` unless the profile
-//!   opts out, 3x retry with backoff on pre-token failures (the loop also
-//!   retries; client-level retry covers connect-phase only).
+//! - `client.rs`: POST {base_url}/chat/completions, bearer auth when the
+//!   profile resolves a key, `stream_options: {"include_usage": true}`
+//!   unless the profile opts out, connect-phase-only retry with a
+//!   configurable backoff schedule (the loop owns retry for HTTP errors).
 
 mod client;
 mod stream;

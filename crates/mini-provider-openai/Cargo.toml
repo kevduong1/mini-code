@@ -20,4 +20,5 @@ reqwest = { workspace = true }
 eventsource-stream = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+# `net` powers the in-test TcpListener SSE fixture server.
+tokio = { workspace = true, features = ["test-util", "net"] }
