@@ -33,6 +33,8 @@ pub struct WiringOptions {
     pub yolo: bool,
     pub no_index: bool,
     pub cache_dir: Option<std::path::PathBuf>,
+    /// Working directory for the agent; None = the process cwd.
+    pub cwd: Option<std::path::PathBuf>,
 }
 
 pub fn build_session(
@@ -40,7 +42,10 @@ pub fn build_session(
     profile: ModelProfile,
     opts: WiringOptions,
 ) -> anyhow::Result<Session> {
-    let cwd = std::env::current_dir().context("getting cwd")?;
+    let cwd = match &opts.cwd {
+        Some(c) => c.clone(),
+        None => std::env::current_dir().context("getting cwd")?,
+    };
 
     // --- provider ----------------------------------------------------------
     let provider = Arc::new(OpenAiProvider::new(profile.clone()));
@@ -111,7 +116,7 @@ pub fn build_session(
     let mut modes = ModeRegistry::new();
     modes.register(Arc::new(BuildMode));
     modes.register(Arc::new(ClassicPlanMode));
-    modes.register(Arc::new(ToolGatedPlanMode));
+    modes.register(Arc::new(ToolGatedPlanMode::new()));
     let mode_names = modes.names();
     if modes.get(&opts.initial_mode).is_none() {
         bail!("unknown mode '{}' (known: {})", opts.initial_mode, mode_names.join(", "));

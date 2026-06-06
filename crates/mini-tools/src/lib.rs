@@ -41,7 +41,16 @@ pub fn builtin_tools(
     reg.register(Arc::new(read_file::ReadFileTool));
     reg.register(Arc::new(write_file::WriteFileTool));
     reg.register(Arc::new(edit_file::EditFileTool));
-    reg.register(Arc::new(bash::BashTool::default()));
+    // After package-manager commands, nudge the search index to rescan
+    // (the fff watcher overflows at ~1024 events, e.g. during npm install).
+    let bash = match &search {
+        Some(idx) => {
+            let idx = idx.clone();
+            bash::BashTool::with_refresh(Arc::new(move || idx.refresh()))
+        }
+        None => bash::BashTool::default(),
+    };
+    reg.register(Arc::new(bash));
     reg.register(Arc::new(ls::LsTool));
     reg.register(Arc::new(search::find_files::FindFilesTool::new(search.clone())));
     reg.register(Arc::new(search::grep::GrepTool::new(search)));

@@ -1,11 +1,7 @@
 //! mini-code: a coding agent harness tuned for small models.
 
-mod cli;
-mod config_load;
-mod logging;
-mod wiring;
-
 use clap::Parser;
+use mini_cli::{cli, config_load, logging, wiring};
 use mini_core::TurnEndReason;
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +37,7 @@ async fn run(cli: cli::Cli) -> anyhow::Result<()> {
         yolo: cli.yolo || cli.prompt.is_some(),
         no_index: cli.no_index,
         cache_dir: cache,
+        cwd: None,
     };
     let session = wiring::build_session(&cfg, profile, opts)?;
 
