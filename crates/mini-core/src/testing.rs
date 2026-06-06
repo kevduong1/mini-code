@@ -3,16 +3,40 @@
 //! (and downstream embedders' tests) use them.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::handle::{EVENT_CAPACITY, EventSink, Shared};
 use crate::config::ModelProfile;
 use crate::extract::{Extracted, RawAssistantOutput, ToolCallExtractor, repair_json};
+use crate::protocol::SessionEvent;
 use crate::provider::{CompletionRequest, DeltaStream, Provider, ProviderError, StreamDelta};
-use crate::tool::{Tool, ToolCtx, ToolEffect, ToolError, ToolOutput, ToolSpec};
+use crate::tool::{OutputLimits, Tool, ToolCtx, ToolEffect, ToolError, ToolOutput, ToolSpec};
 use crate::types::ToolCall;
+
+/// A standalone `ToolCtx` + event receiver for testing tools outside a
+/// running agent (mini-tools' tests, embedder test suites). Events the tool
+/// emits (`ToolCallProgress`...) arrive on the receiver.
+pub fn tool_ctx(cwd: impl Into<PathBuf>) -> (ToolCtx, broadcast::Receiver<SessionEvent>) {
+    let shared = Arc::new(Shared::new());
+    let (tx, rx) = broadcast::channel(EVENT_CAPACITY);
+    let sink = EventSink::new(shared, tx);
+    (
+        ToolCtx {
+            cwd: cwd.into(),
+            call_id: "call_test".to_string(),
+            cancel: CancellationToken::new(),
+            events: sink,
+            depth: 0,
+            limits: OutputLimits::default(),
+        },
+        rx,
+    )
+}
 
 /// A profile pointing nowhere, for tests.
 pub fn test_profile() -> ModelProfile {
