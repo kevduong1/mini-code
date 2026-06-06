@@ -1,0 +1,747 @@
+//! Headless acceptance tests for the agent turn loop (WP4): event ordering,
+//! approvals, cancellation invariants, mode transitions, loop guard, retry
+//! and usage estimation — all driven through `AgentHandle` against scripted
+//! providers.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::StreamExt;
+use tokio_util::sync::CancellationToken;
+
+use mini_core::modes::BuildMode;
+use mini_core::testing::{FnTool, PassthroughExtractor, StubProvider, test_profile};
+use mini_core::{
+    Agent, AgentCommand, AgentConfig, AgentEvent, AgentHandle, ApprovalDecision, DeltaStream,
+    Message, Mode, ModeCtx, ModeRegistry, ModeTransition, PermissionDecision, PermissionPolicy,
+    PolicyCtx, Provider, ProviderError, StreamDelta, ToolCall, ToolCallDelta, ToolEffect,
+    ToolOutput, ToolRegistry, Transcript, TurnEndReason,
+};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+type CallLog = Arc<Mutex<Vec<serde_json::Value>>>;
+
+/// A read-only tool that records its invocations.
+fn echo_tool(log: CallLog) -> Arc<FnTool> {
+    FnTool::new(
+        "echo",
+        "Echo the input text.",
+        ToolEffect::ReadOnly,
+        serde_json::json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"]
+        }),
+        move |args| {
+            log.lock().unwrap().push(args.clone());
+            Ok(ToolOutput::ok(format!("echo: {}", args["text"].as_str().unwrap_or(""))))
+        },
+    )
+}
+
+fn registry_with(tools: &[Arc<FnTool>]) -> ToolRegistry {
+    let mut reg = ToolRegistry::new();
+    for t in tools {
+        reg.register(t.clone());
+    }
+    reg
+}
+
+fn build_agent(provider: Arc<dyn Provider>, tools: ToolRegistry) -> AgentHandle {
+    build_agent_with(provider, tools, |_| {})
+}
+
+fn build_agent_with(
+    provider: Arc<dyn Provider>,
+    tools: ToolRegistry,
+    customize: impl FnOnce(&mut mini_core::AgentBuilder),
+) -> AgentHandle {
+    let mut builder = Agent::builder()
+        .provider(provider)
+        .tools(tools)
+        .extractors(vec![Arc::new(PassthroughExtractor)])
+        .config(AgentConfig::new(test_profile(), std::env::temp_dir()));
+    customize(&mut builder);
+    std::mem::take(&mut builder).build().expect("build agent").spawn()
+}
+
+/// One tool-call stream delta.
+fn tc(index: u32, id: Option<&str>, name: Option<&str>, args: &str) -> Result<StreamDelta, ProviderError> {
+    Ok(StreamDelta::ToolCallDelta(ToolCallDelta {
+        index,
+        id: id.map(str::to_string),
+        name: name.map(str::to_string),
+        arguments_fragment: args.to_string(),
+    }))
+}
+
+/// A hop that calls `echo` with `{"text": text}` then finishes.
+fn echo_call_script(text: &str) -> Vec<Result<StreamDelta, ProviderError>> {
+    vec![
+        tc(0, Some("call_a"), Some("echo"), &format!("{{\"text\":\"{text}\"}}")),
+        Ok(StreamDelta::Done { finish_reason: Some(mini_core::FinishReason::ToolCalls) }),
+    ]
+}
+
+/// Send a user message and collect events until `TurnFinished` (inclusive).
+async fn drive_turn(handle: &AgentHandle, text: &str) -> Vec<AgentEvent> {
+    let mut rx = handle.subscribe();
+    handle
+        .commands
+        .send(AgentCommand::UserMessage { text: text.to_string() })
+        .await
+        .expect("send user message");
+    collect_until_turn_finished(&mut rx).await
+}
+
+async fn collect_until_turn_finished(
+    rx: &mut tokio::sync::broadcast::Receiver<mini_core::SessionEvent>,
+) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("turn did not finish in time")
+            .expect("event channel closed");
+        let done = matches!(ev.event, AgentEvent::TurnFinished { .. });
+        events.push(ev.event);
+        if done {
+            return events;
+        }
+    }
+}
+
+/// Compact tag for ordered-sequence assertions.
+fn tag(ev: &AgentEvent) -> &'static str {
+    match ev {
+        AgentEvent::SessionReady { .. } => "session_ready",
+        AgentEvent::TurnStarted { .. } => "turn_started",
+        AgentEvent::UserMessage { .. } => "user_message",
+        AgentEvent::AssistantDelta { .. } => "assistant_delta",
+        AgentEvent::ReasoningDelta { .. } => "reasoning_delta",
+        AgentEvent::AssistantMessage { .. } => "assistant_message",
+        AgentEvent::ToolCallPending { .. } => "tool_call_pending",
+        AgentEvent::ApprovalRequested { .. } => "approval_requested",
+        AgentEvent::ApprovalResolved { .. } => "approval_resolved",
+        AgentEvent::ToolCallStarted { .. } => "tool_call_started",
+        AgentEvent::ToolCallFinished { .. } => "tool_call_finished",
+        AgentEvent::ModeChanged { .. } => "mode_changed",
+        AgentEvent::Usage { .. } => "usage",
+        AgentEvent::TurnFinished { .. } => "turn_finished",
+        AgentEvent::Error { .. } => "error",
+        AgentEvent::Notice { .. } => "notice",
+        _ => "other",
+    }
+}
+
+fn finish_reason(events: &[AgentEvent]) -> TurnEndReason {
+    events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::TurnFinished { reason, .. } => Some(*reason),
+            _ => None,
+        })
+        .expect("no TurnFinished event")
+}
+
+// ---------------------------------------------------------------------------
+// Test doubles
+// ---------------------------------------------------------------------------
+
+/// Asks for every call.
+struct AskAlways;
+
+#[async_trait::async_trait]
+impl PermissionPolicy for AskAlways {
+    fn name(&self) -> &str {
+        "ask_always"
+    }
+
+    async fn check(&self, _: &ToolCall, _: ToolEffect, _: &PolicyCtx) -> PermissionDecision {
+        PermissionDecision::Ask { reason: "test wants a human".to_string() }
+    }
+}
+
+/// First completion stalls forever after one Text delta; later completions
+/// stream normally. Drives the cancel-mid-stream test.
+struct StallOnce {
+    stalled: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl Provider for StallOnce {
+    fn name(&self) -> &str {
+        "stall_once"
+    }
+
+    async fn complete(
+        &self,
+        _req: mini_core::CompletionRequest,
+        _cancel: CancellationToken,
+    ) -> Result<DeltaStream, ProviderError> {
+        if !self.stalled.swap(true, Ordering::SeqCst) {
+            let stream = futures::stream::iter(vec![Ok(StreamDelta::Text("partial".into()))])
+                .chain(futures::stream::pending());
+            Ok(stream.boxed())
+        } else {
+            let stream = futures::stream::iter(vec![
+                Ok(StreamDelta::Text("recovered".into())),
+                Ok(StreamDelta::Done { finish_reason: None }),
+            ]);
+            Ok(stream.boxed())
+        }
+    }
+}
+
+/// Switches to build with a handoff exactly once, then stays.
+struct HandoffMode {
+    fired: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl Mode for HandoffMode {
+    fn name(&self) -> &str {
+        "handoff-test"
+    }
+
+    async fn on_turn_end(&self, _: &Transcript, _: &ModeCtx) -> ModeTransition {
+        if self.fired.swap(true, Ordering::SeqCst) {
+            ModeTransition::Stay
+        } else {
+            ModeTransition::SwitchTo { mode: "build".to_string(), handoff: Some("plan text".to_string()) }
+        }
+    }
+}
+
+/// Filters the `echo` tool out of the advertised set.
+struct NoEchoMode;
+
+impl Mode for NoEchoMode {
+    fn name(&self) -> &str {
+        "no-echo"
+    }
+
+    fn filter_tools(&self, tools: &ToolRegistry) -> ToolRegistry {
+        tools.filter(|t| t.spec().name != "echo")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Multi-hop happy path
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn multi_hop_tool_turn_event_order_and_snapshot() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_script(vec![
+        Ok(StreamDelta::Text("Let me look. ".into())),
+        tc(0, Some("call_a"), Some("echo"), "{\"text\":\"hi\"}"),
+        Ok(StreamDelta::Done { finish_reason: Some(mini_core::FinishReason::ToolCalls) }),
+    ]);
+    provider.push_script(vec![
+        Ok(StreamDelta::Text("All done.".into())),
+        Ok(StreamDelta::Done { finish_reason: Some(mini_core::FinishReason::Stop) }),
+    ]);
+
+    let log: CallLog = Arc::default();
+    let handle = build_agent(provider.clone(), registry_with(&[echo_tool(log.clone())]));
+    let events = drive_turn(&handle, "do the thing").await;
+
+    let tags: Vec<&str> = events.iter().map(tag).collect();
+    assert_eq!(
+        tags,
+        vec![
+            "session_ready",
+            "turn_started",
+            "user_message",
+            "assistant_delta",
+            "usage",
+            "assistant_message",
+            "tool_call_pending",
+            "tool_call_started",
+            "tool_call_finished",
+            "assistant_delta",
+            "usage",
+            "assistant_message",
+            "turn_finished",
+        ],
+    );
+    assert_eq!(finish_reason(&events), TurnEndReason::Completed);
+
+    // The tool actually ran with the extracted arguments.
+    let calls = log.lock().unwrap().clone();
+    assert_eq!(calls, vec![serde_json::json!({"text": "hi"})]);
+
+    // The pending call carries the extractor name.
+    let via = events.iter().find_map(|e| match e {
+        AgentEvent::ToolCallPending { via, .. } => Some(via.clone()),
+        _ => None,
+    });
+    assert_eq!(via.as_deref(), Some("passthrough"));
+
+    // The second request replays a valid OpenAI conversation.
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(matches!(&requests[1].messages[0], Message::User { content } if content == "do the thing"));
+    assert!(matches!(
+        &requests[1].messages[1],
+        Message::Assistant { content, tool_calls } if content == "Let me look. " && tool_calls.len() == 1
+    ));
+    assert!(matches!(
+        &requests[1].messages[2],
+        Message::Tool { tool_call_id, content } if tool_call_id == "call_a" && content == "echo: hi"
+    ));
+
+    // Snapshot reflects the finished transcript.
+    let snap = handle.snapshot().await;
+    assert!(!snap.turn_active);
+    assert!(snap.usage_total.total() > 0);
+    use mini_core::TranscriptCell as C;
+    assert!(matches!(&snap.transcript[0], C::User { text } if text == "do the thing"));
+    assert!(matches!(&snap.transcript[1], C::Assistant { text, done: true } if text == "Let me look. "));
+    assert!(matches!(
+        &snap.transcript[2],
+        C::ToolCall { call_id, name, output, is_error: false, done: true, .. }
+            if call_id == "call_a" && name == "echo" && output == "echo: hi"
+    ));
+    assert!(matches!(&snap.transcript[3], C::Assistant { text, done: true } if text == "All done."));
+}
+
+// ---------------------------------------------------------------------------
+// 3. Approval flows
+// ---------------------------------------------------------------------------
+
+/// Resolve the next ApprovalRequested with `decision`.
+fn spawn_approver(handle: &AgentHandle, decision: ApprovalDecision) -> tokio::task::JoinHandle<()> {
+    let mut rx = handle.subscribe();
+    let commands = handle.commands.clone();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if let AgentEvent::ApprovalRequested { id, .. } = ev.event {
+                        commands
+                            .send(AgentCommand::Approve { id, decision })
+                            .await
+                            .expect("send approval");
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn approval_approve_runs_the_tool() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_script(echo_call_script("hi"));
+    provider.push_text("done");
+
+    let log: CallLog = Arc::default();
+    let handle = build_agent_with(
+        provider.clone(),
+        registry_with(&[echo_tool(log.clone())]),
+        |b| {
+            *b = std::mem::take(b).permissions(Arc::new(AskAlways));
+        },
+    );
+
+    let approver = spawn_approver(&handle, ApprovalDecision::Approve);
+    let events = drive_turn(&handle, "go").await;
+    approver.await.unwrap();
+
+    assert_eq!(finish_reason(&events), TurnEndReason::Completed);
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::ApprovalRequested { .. })));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ApprovalResolved { decision: ApprovalDecision::Approve, .. }
+    )));
+    assert_eq!(log.lock().unwrap().len(), 1, "approved tool must run");
+}
+
+#[tokio::test(start_paused = true)]
+async fn approval_deny_with_message_reaches_the_model() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_script(echo_call_script("hi"));
+    provider.push_text("understood");
+
+    let log: CallLog = Arc::default();
+    let handle = build_agent_with(
+        provider.clone(),
+        registry_with(&[echo_tool(log.clone())]),
+        |b| {
+            *b = std::mem::take(b).permissions(Arc::new(AskAlways));
+        },
+    );
+
+    let approver = spawn_approver(&handle, ApprovalDecision::DenyWithMessage("nope".to_string()));
+    let events = drive_turn(&handle, "go").await;
+    approver.await.unwrap();
+
+    assert_eq!(finish_reason(&events), TurnEndReason::Completed);
+    assert!(log.lock().unwrap().is_empty(), "denied tool must not run");
+
+    // The corrective tool result is in the NEXT request to the model.
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let denied = requests[1].messages.iter().any(|m| {
+        matches!(m, Message::Tool { content, .. } if content == "user denied: nope")
+    });
+    assert!(denied, "model must see the denial message: {:?}", requests[1].messages);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Cancellation
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn cancel_mid_approval_backfills_open_calls_and_session_survives() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_script(echo_call_script("hi"));
+    provider.push_text("second turn ok");
+
+    let log: CallLog = Arc::default();
+    let handle = build_agent_with(
+        provider.clone(),
+        registry_with(&[echo_tool(log.clone())]),
+        |b| {
+            *b = std::mem::take(b).permissions(Arc::new(AskAlways));
+        },
+    );
+
+    // Cancel as soon as the approval is requested.
+    let mut rx = handle.subscribe();
+    let commands = handle.commands.clone();
+    let canceller = tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) if matches!(ev.event, AgentEvent::ApprovalRequested { .. }) => {
+                    commands.send(AgentCommand::Cancel).await.expect("send cancel");
+                    return;
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    });
+
+    let events = drive_turn(&handle, "go").await;
+    canceller.await.unwrap();
+    assert_eq!(finish_reason(&events), TurnEndReason::Cancelled);
+    assert!(log.lock().unwrap().is_empty(), "cancelled call must not run");
+
+    // A subsequent turn works, and its request shows the backfilled result —
+    // the transcript stayed a valid OpenAI conversation.
+    let events = drive_turn(&handle, "again").await;
+    assert_eq!(finish_reason(&events), TurnEndReason::Completed);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let backfilled = requests[1].messages.iter().any(|m| {
+        matches!(m, Message::Tool { tool_call_id, content }
+            if tool_call_id == "call_a" && content == "[cancelled by user]")
+    });
+    assert!(backfilled, "open call must be backfilled: {:?}", requests[1].messages);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_mid_stream_and_subsequent_turn_works() {
+    let provider = Arc::new(StallOnce { stalled: AtomicBool::new(false) });
+    let handle = build_agent(provider, ToolRegistry::new());
+
+    // Cancel right after the first delta lands.
+    let mut rx = handle.subscribe();
+    let commands = handle.commands.clone();
+    let canceller = tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) if matches!(ev.event, AgentEvent::AssistantDelta { .. }) => {
+                    commands.send(AgentCommand::Cancel).await.expect("send cancel");
+                    return;
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    });
+
+    let events = drive_turn(&handle, "stall").await;
+    canceller.await.unwrap();
+    assert_eq!(finish_reason(&events), TurnEndReason::Cancelled);
+
+    let events = drive_turn(&handle, "again").await;
+    assert_eq!(finish_reason(&events), TurnEndReason::Completed);
+    let text = events.iter().find_map(|e| match e {
+        AgentEvent::AssistantMessage { text, .. } => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(text.as_deref(), Some("recovered"));
+}
+
+// ---------------------------------------------------------------------------
+// 5. Mode transition with handoff
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn mode_transition_runs_handoff_as_user_message() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("here is my plan");
+    provider.push_text("executing the plan");
+
+    let mut modes = ModeRegistry::new();
+    modes.register(Arc::new(HandoffMode { fired: AtomicBool::new(false) }));
+    modes.register(Arc::new(BuildMode));
+
+    let handle = build_agent_with(provider.clone(), ToolRegistry::new(), |b| {
+        *b = std::mem::take(b)
+            .modes(modes)
+            .config_patch(|c| c.initial_mode = "handoff-test".to_string());
+    });
+
+    let events = drive_turn(&handle, "make a plan").await;
+    assert_eq!(finish_reason(&events), TurnEndReason::Completed);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ModeChanged { from, to } if from == "handoff-test" && to == "build"
+    )));
+
+    // The handoff ran as a user message and a second hop happened.
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let handoff = requests[1]
+        .messages
+        .iter()
+        .any(|m| matches!(m, Message::User { content } if content == "plan text"));
+    assert!(handoff, "handoff must be a user message: {:?}", requests[1].messages);
+
+    let snap = handle.snapshot().await;
+    assert_eq!(snap.mode, "build");
+}
+
+// ---------------------------------------------------------------------------
+// 6. SetMode between turns + tool filtering
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn set_mode_between_turns_applies_tool_filter() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("first");
+    provider.push_text("second");
+
+    let log: CallLog = Arc::default();
+    let other = FnTool::new(
+        "list",
+        "List things.",
+        ToolEffect::ReadOnly,
+        serde_json::json!({"type": "object", "properties": {}}),
+        |_| Ok(ToolOutput::ok("ok")),
+    );
+    let mut modes = ModeRegistry::new();
+    modes.register(Arc::new(BuildMode));
+    modes.register(Arc::new(NoEchoMode));
+
+    let handle = build_agent_with(
+        provider.clone(),
+        registry_with(&[echo_tool(log), other]),
+        |b| {
+            *b = std::mem::take(b).modes(modes);
+        },
+    );
+
+    drive_turn(&handle, "one").await;
+
+    let mut rx = handle.subscribe();
+    handle
+        .commands
+        .send(AgentCommand::SetMode { mode: "no-echo".to_string() })
+        .await
+        .unwrap();
+    // The mode switch is acknowledged before the next turn.
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("no ModeChanged")
+            .expect("channel closed");
+        if matches!(&ev.event, AgentEvent::ModeChanged { from, to } if from == "build" && to == "no-echo")
+        {
+            break;
+        }
+    }
+
+    drive_turn(&handle, "two").await;
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let names = |i: usize| requests[i].tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert!(names(0).contains(&"echo".to_string()), "build mode advertises echo");
+    assert!(!names(1).contains(&"echo".to_string()), "no-echo mode filters echo out");
+    assert!(names(1).contains(&"list".to_string()));
+
+    let snap = handle.snapshot().await;
+    assert_eq!(snap.mode, "no-echo");
+}
+
+// ---------------------------------------------------------------------------
+// 7. Loop guard, MaxTurns, native_tools=false, usage estimation, retry
+// ---------------------------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn loop_guard_skips_third_identical_call() {
+    let provider = Arc::new(StubProvider::new());
+    for _ in 0..3 {
+        provider.push_script(echo_call_script("same"));
+    }
+    provider.push_text("ok I will stop");
+
+    let log: CallLog = Arc::default();
+    let handle = build_agent(provider.clone(), registry_with(&[echo_tool(log.clone())]));
+    let events = drive_turn(&handle, "go").await;
+
+    assert_eq!(finish_reason(&events), TurnEndReason::Completed);
+    assert_eq!(log.lock().unwrap().len(), 2, "third identical call must be skipped");
+
+    // The model saw the corrective nudge on the fourth request.
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    let nudged = requests[3].messages.iter().any(|m| {
+        matches!(m, Message::Tool { content, .. }
+            if content == "You already ran echo with these arguments; do something different.")
+    });
+    assert!(nudged, "{:?}", requests[3].messages);
+}
+
+#[tokio::test(start_paused = true)]
+async fn hop_budget_exhaustion_ends_with_max_turns() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_script(echo_call_script("a"));
+    provider.push_script(echo_call_script("b"));
+
+    let log: CallLog = Arc::default();
+    let handle = build_agent_with(
+        provider.clone(),
+        registry_with(&[echo_tool(log.clone())]),
+        |b| {
+            *b = std::mem::take(b).config_patch(|c| c.max_tool_turns = 2);
+        },
+    );
+    let events = drive_turn(&handle, "go").await;
+    assert_eq!(finish_reason(&events), TurnEndReason::MaxTurns);
+    assert_eq!(log.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_native_tools_are_listed_in_the_prompt() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("hello");
+
+    let log: CallLog = Arc::default();
+    let handle = build_agent_with(provider.clone(), registry_with(&[echo_tool(log)]), |b| {
+        *b = std::mem::take(b).config_patch(|c| c.profile.native_tools = false);
+    });
+    drive_turn(&handle, "hi").await;
+
+    let requests = provider.requests();
+    assert!(requests[0].tools.is_empty(), "payload must not advertise tools");
+    let system = &requests[0].system;
+    assert!(system.contains("- echo(text): Echo the input text."), "{system}");
+    assert!(system.contains("<tool_call>"), "{system}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_usage_is_estimated() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("done"); // 4 chars => 1 estimated completion token
+
+    let handle = build_agent(provider, ToolRegistry::new());
+    let events = drive_turn(&handle, "please summarize this repository").await;
+
+    let usage = events.iter().find_map(|e| match e {
+        AgentEvent::Usage { usage, estimated, .. } => Some((*usage, *estimated)),
+        _ => None,
+    });
+    let (usage, estimated) = usage.expect("usage event");
+    assert!(estimated);
+    assert_eq!(usage.completion_tokens, 1);
+    assert!(usage.prompt_tokens > 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn server_reported_usage_is_forwarded_verbatim() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_script(vec![
+        Ok(StreamDelta::Text("hi".into())),
+        Ok(StreamDelta::Usage(mini_core::TokenUsage { prompt_tokens: 10, completion_tokens: 2 })),
+        Ok(StreamDelta::Done { finish_reason: None }),
+    ]);
+
+    let handle = build_agent(provider, ToolRegistry::new());
+    let events = drive_turn(&handle, "hi").await;
+
+    let usages: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Usage { usage, estimated, .. } => Some((*usage, *estimated)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usages.len(), 1, "no estimate when the server reported usage");
+    assert!(!usages[0].1);
+    assert_eq!(usages[0].0.prompt_tokens, 10);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pre_token_connect_error_retries_then_succeeds() {
+    let provider = Arc::new(StubProvider::new());
+    // First attempt: the stream's first item is a retryable connect error.
+    provider.push_script(vec![Err(ProviderError::Connect("connection refused".into()))]);
+    provider.push_text("recovered");
+
+    let handle = build_agent(provider.clone(), ToolRegistry::new());
+    let started = tokio::time::Instant::now();
+    let events = drive_turn(&handle, "go").await;
+
+    assert_eq!(finish_reason(&events), TurnEndReason::Completed);
+    assert_eq!(provider.requests().len(), 2, "exactly one retry");
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "backoff must wait 1s (virtual): {:?}",
+        started.elapsed()
+    );
+    let text = events.iter().find_map(|e| match e {
+        AgentEvent::AssistantMessage { text, .. } => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(text.as_deref(), Some("recovered"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_set_mode_is_a_notice() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("ok");
+    let handle = build_agent(provider, ToolRegistry::new());
+
+    let mut rx = handle.subscribe();
+    handle
+        .commands
+        .send(AgentCommand::SetMode { mode: "nonsense".to_string() })
+        .await
+        .unwrap();
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("no Notice")
+            .expect("channel closed");
+        if let AgentEvent::Notice { text } = &ev.event {
+            assert!(text.contains("unknown mode 'nonsense'"), "{text}");
+            break;
+        }
+    }
+    // The session still works.
+    let events = drive_turn(&handle, "hi").await;
+    assert_eq!(finish_reason(&events), TurnEndReason::Completed);
+}
