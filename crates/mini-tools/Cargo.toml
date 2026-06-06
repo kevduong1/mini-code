@@ -20,6 +20,8 @@ fff-search = { workspace = true }
 regex = { workspace = true }
 walkdir = { workspace = true }
 globset = { workspace = true }
+# bash: SIGKILL of the whole process group on timeout/cancel (kill(-pid)).
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

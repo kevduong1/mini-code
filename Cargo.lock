@@ -1812,6 +1812,7 @@ dependencies = [
  "fff-search",
  "futures",
  "globset",
+ "libc",
  "mini-core",
  "regex",
  "serde",

@@ -41,7 +41,7 @@ pub fn builtin_tools(
     reg.register(Arc::new(read_file::ReadFileTool));
     reg.register(Arc::new(write_file::WriteFileTool));
     reg.register(Arc::new(edit_file::EditFileTool));
-    reg.register(Arc::new(bash::BashTool));
+    reg.register(Arc::new(bash::BashTool::default()));
     reg.register(Arc::new(ls::LsTool));
     reg.register(Arc::new(search::find_files::FindFilesTool::new(search.clone())));
     reg.register(Arc::new(search::grep::GrepTool::new(search)));
