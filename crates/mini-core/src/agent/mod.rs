@@ -139,7 +139,7 @@ pub(crate) struct RunnerParts {
     pub config: AgentConfig,
     pub shared: Arc<handle::Shared>,
     pub sink: EventSink,
-    pub rx: mpsc::Receiver<handle::RunnerMsg>,
+    pub rx: mpsc::UnboundedReceiver<handle::RunnerMsg>,
     pub session_cancel: CancellationToken,
 }
 
@@ -151,7 +151,12 @@ impl Agent {
     /// Start the session tasks (router + runner) and return the handle.
     pub fn spawn(self) -> AgentHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel(handle::COMMAND_CAPACITY);
-        let (runner_tx, runner_rx) = mpsc::channel(handle::RUNNER_QUEUE);
+        // Unbounded on purpose: the router forwards user messages / mode
+        // switches here and MUST NOT block on a full queue — if it did, it
+        // could no longer process Cancel/Approve/Answer, wedging a turn that
+        // is parked on an approval or a long tool. User-paced input can't
+        // realistically flood this.
+        let (runner_tx, runner_rx) = mpsc::unbounded_channel();
         let (events_tx, _) = broadcast::channel(handle::EVENT_CAPACITY);
         let shared = Arc::new(handle::Shared::new());
         let sink = EventSink::new(shared.clone(), events_tx.clone());

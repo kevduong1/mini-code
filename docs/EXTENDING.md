@@ -90,7 +90,9 @@ Register: `modes.register(Arc::new(InterviewPlanMode));` — switch live with `S
 
 The strategy **owns the `spawn_agent` schema the parent model sees** — you can change the model-facing interface without touching the loop or the tool. Compare `subagents/one_shot.rs` (single read-only child) with `subagents/supervised.rs` (worker + critic + retry, different schema): that delta is the extension recipe.
 
-The machinery you compose: `ctx.spawner.child(id, depth)` → a pre-loaded `AgentBuilder` you narrow (tool subsets via `registry.subset(...)`, turn budgets via `config_patch`); `forward_events(&handle, ctx.events.nested(child_id))` so the frontend renders the child's stream as a tree; `handle.run_to_completion(task, cancel)`.
+The machinery you compose: `ctx.spawner.child(id, depth)?` → a pre-loaded `AgentBuilder` you narrow — tool subsets via `builder.tools(ctx.spawner.base_tools().subset(&["read_file", "grep"]))`, turn budgets via `config_patch`; then `forward_events(&handle, ctx.events.nested(child_id))` so a frontend consuming the live `SubagentEvent` stream can show the child's progress as a tree; `handle.run_to_completion(task, ctx.cancel.child_token())`.
+
+> Note on event nesting: child events are wrapped as `SubagentEvent` and carried on the parent's stream with full fidelity. The *snapshot* reducer summarises a subagent as a single cell (start → result) rather than folding its interior; a frontend wanting the full tree keeps a per-child sub-snapshot fed by the live `SubagentEvent`s. The bundled TUI shows the summary line.
 
 Register: swap the strategy in `wiring.rs` or `--strategy my_strategy`.
 

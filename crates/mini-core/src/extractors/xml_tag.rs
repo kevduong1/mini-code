@@ -50,11 +50,17 @@ impl ToolCallExtractor for XmlTagExtractor {
         while let Some(rel) = text[from..].find(OPEN_TAG) {
             let open_at = from + rel;
             let body_start = open_at + OPEN_TAG.len();
-            let (body_end, span_end) = match text[body_start..].find(CLOSE_TAG) {
-                Some(p) => (body_start + p, body_start + p + CLOSE_TAG.len()),
-                None => (text.len(), text.len()),
+            // Find the JSON object string-aware: a literal "</tool_call>"
+            // inside an argument string (e.g. the model writing a file that
+            // documents this very format) must NOT terminate the call early.
+            let Some((obj_start, obj_end)) = json_object_span(text, body_start) else {
+                from = body_start;
+                continue;
             };
-            if let Some((name, args)) = parse_call_body(&text[body_start..body_end]) {
+            // The closing tag, if it follows the object, is folded into the
+            // removed span so it doesn't leak into cleaned_text.
+            let span_end = close_tag_end(text, obj_end, CLOSE_TAG);
+            if let Some((name, args)) = parse_call_body(&text[obj_start..obj_end]) {
                 candidates.push((open_at..span_end, name, args));
             }
             if span_end >= text.len() {
@@ -63,24 +69,24 @@ impl ToolCallExtractor for XmlTagExtractor {
             from = span_end;
         }
 
-        // <function=name>{args}</function>, same unclosed tolerance.
+        // <function=name>{args}</function>: the body is the args object
+        // directly. Same string-aware object scan + unclosed tolerance.
         for cap in FN_OPEN.captures_iter(text) {
             let whole = cap.get(0).expect("regex group 0");
             let name = cap[1].to_string();
             let body_start = whole.end();
-            let (body_end, span_end) = match text[body_start..].find(FN_CLOSE_TAG) {
-                Some(p) => (body_start + p, body_start + p + FN_CLOSE_TAG.len()),
-                None => (text.len(), text.len()),
-            };
-            let body = text[body_start..body_end].trim();
-            let args = if body.is_empty() {
-                serde_json::json!({})
-            } else {
-                match repair_json(body) {
-                    Ok(v) if v.is_object() => v,
-                    _ => serde_json::json!({}),
+            let (args, obj_end) = match json_object_span(text, body_start) {
+                Some((obj_start, obj_end)) => {
+                    let v = match repair_json(&text[obj_start..obj_end]) {
+                        Ok(v) if v.is_object() => v,
+                        _ => serde_json::json!({}),
+                    };
+                    (v, obj_end)
                 }
+                // No object before the close tag => no/empty args.
+                None => (serde_json::json!({}), body_start),
             };
+            let span_end = close_tag_end(text, obj_end, FN_CLOSE_TAG);
             candidates.push((whole.start()..span_end, name, args));
         }
 
@@ -114,13 +120,58 @@ impl ToolCallExtractor for XmlTagExtractor {
 }
 
 /// Parse a `<tool_call>` body: a JSON object with a `name` and optional
-/// `arguments`/`parameters`.
+/// `arguments`/`parameters`. The explicit tag is a strong enough signal that
+/// we don't also require an args key here (unlike bare JSON).
 fn parse_call_body(body: &str) -> Option<(String, serde_json::Value)> {
     let v = repair_json(body).ok()?;
     let obj = v.as_object()?;
     let name = obj.get("name")?.as_str()?.to_string();
     let args = obj.get("arguments").or_else(|| obj.get("parameters")).cloned();
     Some((name, normalize_args(args)))
+}
+
+/// Byte index just past the balanced `{...}` beginning at the first `{` at or
+/// after `from`, string-aware (brackets/quotes inside JSON strings are
+/// ignored). Returns `(obj_start, obj_end)`; `obj_end == text.len()` when the
+/// object is truncated (the caller's `repair_json` appends the closers).
+/// `None` when there is no `{` at all.
+pub(crate) fn json_object_span(text: &str, from: usize) -> Option<(usize, usize)> {
+    let start = text[from..].find('{').map(|i| i + from)?;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escape = false;
+    for (i, &b) in text.as_bytes().iter().enumerate().skip(start) {
+        if escape {
+            escape = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_str => escape = true,
+            b'"' => in_str = !in_str,
+            b'{' | b'[' if !in_str => depth += 1,
+            b'}' | b']' if !in_str => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((start, i + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((start, text.len()))
+}
+
+/// If `close` follows `obj_end` after only whitespace, return the index past
+/// it (folding the closing tag into the removed span); otherwise `obj_end`.
+fn close_tag_end(text: &str, obj_end: usize, close: &str) -> usize {
+    let rest = &text[obj_end..];
+    let trimmed = rest.trim_start();
+    let ws = rest.len() - trimmed.len();
+    if trimmed.starts_with(close) {
+        obj_end + ws + close.len()
+    } else {
+        obj_end
+    }
 }
 
 /// Args must end up a JSON object: objects pass through, stringified JSON is

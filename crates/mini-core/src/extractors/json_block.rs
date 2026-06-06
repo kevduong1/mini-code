@@ -9,19 +9,21 @@
 //!   text after a short prose prefix (heuristic: <=240 chars and <=3 lines
 //!   before the first `{`) — deeper JSON is treated as quoted material;
 //! - accepted shapes: `{"name", "arguments"}`, `{"tool", "parameters"}`,
-//!   `{"function": {"name", "arguments"}}` (args/params keys
-//!   interchangeable everywhere); a missing args key means `{}`.
+//!   `{"function": {"name", "arguments"}}` (args/params keys interchangeable).
+//!   An `arguments`/`parameters` key must be PRESENT: bare JSON is a weak
+//!   signal, and requiring the args key keeps prose JSON (config dumps,
+//!   explanations) that merely contains a tool-like `name` from executing.
 //! - JSON parses via [`repair_json`] (single quotes, trailing commas,
 //!   truncation). Names not in `known_tools` drop; if every candidate drops,
 //!   `None` — so prose JSON naming nothing real is never executed.
-//! - Plain prose JSON that is NOT call-shaped (no recognized name key) is
-//!   never claimed: answers legitimately contain JSON.
+//! - Plain prose JSON that is NOT call-shaped (no recognized name key, or no
+//!   args key) is never claimed: answers legitimately contain JSON.
 //! - `cleaned_text` is the text with the matched block(s) removed, trimmed.
 
 use std::collections::HashSet;
 use std::ops::Range;
 
-use super::xml_tag::{normalize_args, remove_spans};
+use super::xml_tag::{json_object_span, normalize_args, remove_spans};
 use crate::extract::{Extracted, RawAssistantOutput, ToolCallExtractor, repair_json};
 use crate::tool::ToolSpec;
 use crate::types::ToolCall;
@@ -83,19 +85,32 @@ fn fenced_candidates(text: &str) -> Vec<(Range<usize>, String, serde_json::Value
         let Some(nl) = text[info_start..].find('\n') else { break };
         let info = text[info_start..info_start + nl].trim();
         let body_start = info_start + nl + 1;
-        let (body_end, span_end) = match text[body_start..].find("```") {
-            Some(p) => (body_start + p, body_start + p + 3),
-            None => (text.len(), text.len()),
-        };
-        if (info.is_empty() || info.eq_ignore_ascii_case("json"))
-            && let Some((name, args)) = parse_call_shape(&text[body_start..body_end])
-        {
-            out.push((fence_at..span_end, name, args));
+
+        if info.is_empty() || info.eq_ignore_ascii_case("json") {
+            // Find the JSON object string-aware so a code fence INSIDE a
+            // string argument (e.g. write_file content that is itself
+            // markdown) can't truncate the call at the wrong ```.
+            if let Some((obj_start, obj_end)) = json_object_span(text, body_start) {
+                let span_end = match text[obj_end..].find("```") {
+                    Some(p) => obj_end + p + 3,
+                    None => text.len(),
+                };
+                if let Some((name, args)) = parse_call_shape(&text[obj_start..obj_end]) {
+                    out.push((fence_at..span_end, name, args));
+                }
+                if span_end >= text.len() {
+                    break;
+                }
+                from = span_end;
+                continue;
+            }
         }
-        if span_end >= text.len() {
-            break;
+
+        // Not a JSON fence (or no object): skip past its closing fence.
+        match text[body_start..].find("```") {
+            Some(p) => from = body_start + p + 3,
+            None => break,
         }
-        from = span_end;
     }
     out
 }
@@ -109,52 +124,31 @@ fn bare_candidate(text: &str) -> Option<(Range<usize>, String, serde_json::Value
     {
         return None;
     }
-    let end = balanced_end(text, start).unwrap_or(text.len());
+    let (_, end) = json_object_span(text, start)?;
     let (name, args) = parse_call_shape(&text[start..end])?;
     Some((start..end, name, args))
 }
 
-/// End (exclusive) of the balanced `{...}` starting at `start`, string-aware.
-/// `None` when the object is truncated (repair_json appends the closers).
-fn balanced_end(s: &str, start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut escape = false;
-    for (i, &b) in bytes.iter().enumerate().skip(start) {
-        if escape {
-            escape = false;
-            continue;
-        }
-        match b {
-            b'\\' if in_str => escape = true,
-            b'"' => in_str = !in_str,
-            b'{' | b'[' if !in_str => depth += 1,
-            b'}' | b']' if !in_str => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i + 1);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Recognize the accepted call shapes; anything else is prose JSON.
+///
+/// Unlike the explicit `<tool_call>` tag, bare/fenced JSON is a WEAK signal:
+/// a registered tool name (`ls`, `bash`, `grep`) can appear by coincidence in
+/// a config dump or an explanation. To avoid executing prose, we require an
+/// `arguments`/`parameters` key to be PRESENT — every documented call format
+/// carries one, and prose JSON essentially never does. Missing it is treated
+/// as a miss (the model simply retries), which is far safer than a false
+/// tool execution.
 fn parse_call_shape(s: &str) -> Option<(String, serde_json::Value)> {
     let v = repair_json(s).ok()?;
     let obj = v.as_object()?;
-    if let Some(f) = obj.get("function") {
-        let fo = f.as_object()?;
+    if let Some(fo) = obj.get("function").and_then(|f| f.as_object()) {
         let name = fo.get("name")?.as_str()?.to_string();
-        let args = fo.get("arguments").or_else(|| fo.get("parameters")).cloned();
-        return Some((name, normalize_args(args)));
+        let args = fo.get("arguments").or_else(|| fo.get("parameters"))?;
+        return Some((name, normalize_args(Some(args.clone()))));
     }
     let name = obj.get("name").or_else(|| obj.get("tool"))?.as_str()?.to_string();
-    let args = obj.get("arguments").or_else(|| obj.get("parameters")).cloned();
-    Some((name, normalize_args(args)))
+    let args = obj.get("arguments").or_else(|| obj.get("parameters"))?;
+    Some((name, normalize_args(Some(args.clone()))))
 }
 
 #[cfg(test)]
@@ -279,5 +273,60 @@ mod tests {
     fn plain_prose_returns_none() {
         let r = raw("All done. The function returns 42.");
         assert!(JsonBlockExtractor.extract(&r, &known()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod review_regressions {
+    use super::*;
+    use serde_json::json;
+
+    fn known() -> Vec<ToolSpec> {
+        ["read_file", "write_file", "ls", "bash", "grep"]
+            .iter()
+            .map(|n| ToolSpec {
+                name: n.to_string(),
+                description: "x.".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+            })
+            .collect()
+    }
+
+    fn raw(text: &str) -> RawAssistantOutput {
+        RawAssistantOutput { text: text.to_string(), native_calls: vec![], finish_reason: None }
+    }
+
+    /// #4: a fenced write_file whose `content` is itself markdown with a code
+    /// fence must not be truncated at the inner ```.
+    #[test]
+    fn fenced_call_with_inner_code_fence_in_content_is_not_truncated() {
+        let text = "```json\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"README.md\", \"content\": \"# Title\\n```rust\\nfn main() {}\\n```\\ndone\"}}\n```";
+        let out = JsonBlockExtractor.extract(&raw(text), &known()).expect("claim");
+        assert_eq!(out.calls.len(), 1);
+        assert_eq!(out.calls[0].name, "write_file");
+        let content = out.calls[0].arguments["content"].as_str().unwrap();
+        assert!(content.contains("fn main()"), "content truncated: {content:?}");
+        assert!(content.contains("done"), "content truncated: {content:?}");
+    }
+
+    /// #5: prose JSON that merely contains a `name` matching a tool — but no
+    /// arguments key — must NOT be executed.
+    #[test]
+    fn prose_json_without_args_key_is_not_a_call() {
+        // A config-dump / explanation the model might write in its answer.
+        let text = "Here is the manifest:\n```json\n{\"name\": \"grep\", \"version\": \"1.2\", \"description\": \"fast search\"}\n```";
+        assert!(
+            JsonBlockExtractor.extract(&raw(text), &known()).is_none(),
+            "prose JSON with a tool-like name but no args must not be claimed"
+        );
+    }
+
+    /// #5 control: a real call (with an args key) is still claimed.
+    #[test]
+    fn real_call_with_args_key_is_still_claimed() {
+        let text = "```json\n{\"name\": \"ls\", \"arguments\": {\"path\": \".\"}}\n```";
+        let out = JsonBlockExtractor.extract(&raw(text), &known()).expect("claim");
+        assert_eq!(out.calls[0].name, "ls");
+        assert_eq!(out.calls[0].arguments, json!({"path": "."}));
     }
 }

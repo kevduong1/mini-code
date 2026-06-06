@@ -101,7 +101,8 @@ fn shape_tail(lines: &[String], limits: &OutputLimits) -> (String, bool) {
     while head_end < lines.len()
         && head_end < TAIL_HEAD_LINES
         && head_end + 1 < budget_lines
-        && head_used + lines[head_end].len() + 1 <= budget_bytes / 2
+        // `+1` newline cost folded into the strict `<` (a+1 <= b == a < b).
+        && head_used + lines[head_end].len() < budget_bytes / 2
     {
         head_used += lines[head_end].len() + 1;
         head_end += 1;
@@ -113,7 +114,7 @@ fn shape_tail(lines: &[String], limits: &OutputLimits) -> (String, bool) {
     let mut tail_used = 0usize;
     while tail_start > head_end
         && head_end + (lines.len() - tail_start) < budget_lines
-        && head_used + tail_used + lines[tail_start - 1].len() + 1 <= budget_bytes
+        && head_used + tail_used + lines[tail_start - 1].len() < budget_bytes
     {
         tail_used += lines[tail_start - 1].len() + 1;
         tail_start -= 1;
@@ -150,10 +151,7 @@ fn shape_tail(lines: &[String], limits: &OutputLimits) -> (String, bool) {
 /// Clip a line to `max` CHARS (not bytes), appending `…`. Returns `None`
 /// when the line already fits.
 pub(crate) fn clip_chars(line: &str, max: usize) -> Option<String> {
-    match line.char_indices().nth(max) {
-        Some((i, _)) => Some(format!("{}…", &line[..i])),
-        None => None,
-    }
+    line.char_indices().nth(max).map(|(i, _)| format!("{}…", &line[..i]))
 }
 
 /// Largest byte index `<= i` that is a char boundary of `s`.

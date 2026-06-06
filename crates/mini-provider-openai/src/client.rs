@@ -6,9 +6,12 @@
 //! profile held by the struct is the construction-time default exposed via
 //! [`OpenAiProvider::profile`].
 //!
-//! Retry policy: ONLY connect-phase failures are retried here (no tokens
-//! consumed, request never processed — always safe). HTTP error statuses are
-//! returned as `ProviderError::Http`; the agent loop owns retry for those.
+//! Retry policy: by default this client is SINGLE-SHOT — the agent loop's
+//! `open_stream` owns pre-token retry (connect errors and 5xx/429 alike), so
+//! retrying here too would compound (N×M attempts). The internal
+//! connect-retry loop remains available via [`OpenAiProvider::with_backoff`]
+//! (used by tests and embedders that drive the provider without the loop).
+//! A `connect_timeout` bounds how long an unreachable host can hang.
 
 use std::time::Duration;
 
@@ -23,18 +26,24 @@ use crate::{stream, wire};
 pub struct OpenAiProvider {
     profile: ModelProfile,
     http: reqwest::Client,
-    /// Connect-phase retry delays, one retry per entry (default 1s/2s/4s).
-    /// Tests replace this with zeros via [`OpenAiProvider::with_backoff`].
+    /// Connect-phase retry delays, one retry per entry. Empty by default
+    /// (single-shot — the agent loop owns retry). Tests/embedders that drive
+    /// the provider directly set this via [`OpenAiProvider::with_backoff`].
     backoff: Vec<Duration>,
 }
 
+/// Bound on how long a single connect attempt may hang before failing — keeps
+/// an unreachable `base_url` (typo'd host, server down) from stalling instead
+/// of surfacing a prompt error the loop can retry/report.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl OpenAiProvider {
     pub fn new(profile: ModelProfile) -> Self {
-        Self {
-            profile,
-            http: reqwest::Client::new(),
-            backoff: vec![Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)],
-        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { profile, http, backoff: Vec::new() }
     }
 
     /// Override the connect-retry backoff schedule (mainly for tests).

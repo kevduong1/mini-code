@@ -50,11 +50,13 @@ async fn run(cli: cli::Cli) -> anyhow::Result<()> {
         .map_err(Into::into),
     };
 
-    // Orderly teardown on every path.
+    // Orderly teardown on every path: stop the agent FIRST so no in-flight
+    // tool can run a search against an index whose background threads we are
+    // about to stop, THEN shut the search index down.
+    let _ = session.handle.shutdown().await;
     if let Some(search) = &session.search {
         search.shutdown();
     }
-    let _ = session.handle.shutdown().await;
     result
 }
 

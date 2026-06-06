@@ -84,6 +84,10 @@ const MAX_RETRIES: u32 = 3;
 /// `mode.gate` may rewrite a call and the rewrite is re-gated; cap the
 /// chain so a confused mode cannot loop forever.
 const MAX_GATE_REWRITES: u32 = 4;
+/// On cancel, how long to let an in-flight tool observe its own cancel token
+/// and tear down (kill a process group, forward Cancel to a subagent) before
+/// the turn stops waiting for it.
+const KILL_GRACE: Duration = Duration::from_secs(3);
 /// Identical (name, args) executions allowed per turn before the loop
 /// guard skips and corrects.
 const LOOP_GUARD_LIMIT: u32 = 2;
@@ -180,7 +184,7 @@ struct Runner {
     config: AgentConfig,
     shared: Arc<Shared>,
     sink: EventSink,
-    rx: mpsc::Receiver<RunnerMsg>,
+    rx: mpsc::UnboundedReceiver<RunnerMsg>,
     session_cancel: CancellationToken,
     transcript: Transcript,
     /// Current mode, tracked by name (registry lookup per hop so `SetMode`
@@ -452,7 +456,12 @@ impl Runner {
                         );
                         return CallFlow::Continue;
                     }
-                    call = new_call;
+                    // Keep the ORIGINAL id: the assistant message already
+                    // advertised this tool_call by id, and the UI cell + the
+                    // eventual Tool result are keyed on it. A new id would
+                    // orphan the result (invalid OpenAI transcript) and leave
+                    // the snapshot cell forever unfinished.
+                    call = ToolCall { id: call.id.clone(), ..new_call };
                     effect = effect_of(tools, &call);
                 }
             }
@@ -531,13 +540,21 @@ impl Runner {
             limits: self.config.limits,
         };
         let started = tokio::time::Instant::now();
+        let dispatch = tools.dispatch(&call, &ctx);
+        tokio::pin!(dispatch);
         let out = tokio::select! {
             biased;
-            // Dropping the dispatch future tears the tool down
-            // (kill_on_drop children die); finish_cancelled backfills the
-            // missing result.
-            _ = cancel.cancelled() => return CallFlow::Cancelled,
-            out = tools.dispatch(&call, &ctx) => out,
+            out = &mut dispatch => out,
+            _ = cancel.cancelled() => {
+                // Do NOT drop the future: the tool's own `ctx.cancel` (a child
+                // of this token) has just fired, and it needs to be polled so
+                // it can tear itself down — bash kills its whole process group
+                // (kill_on_drop only reaps the direct child), a subagent
+                // forwards Cancel to its child. Give it a bounded grace, then
+                // end the turn via the cancel path regardless.
+                let _ = tokio::time::timeout(KILL_GRACE, &mut dispatch).await;
+                return CallFlow::Cancelled;
+            }
         };
         self.sink.emit(AgentEvent::ToolCallFinished {
             call_id: call.id.clone(),

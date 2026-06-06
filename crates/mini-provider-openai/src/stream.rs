@@ -91,6 +91,12 @@ struct Pipeline {
     queue: VecDeque<Result<StreamDelta, ProviderError>>,
     pending_finish: Option<FinishReason>,
     finished: bool,
+    /// Set once the server uses a dedicated reasoning channel
+    /// (`reasoning_content`/`reasoning`). After that we stop scanning
+    /// `content` for inline `<think>` tags — that heuristic is a last resort
+    /// for servers WITHOUT a reasoning channel, and running it unconditionally
+    /// would eat legitimate literal `<think>` text the model writes in prose.
+    saw_reasoning_channel: bool,
 }
 
 impl Pipeline {
@@ -98,6 +104,7 @@ impl Pipeline {
         Self {
             splitter: ThinkSplitter::default(),
             queue: VecDeque::new(),
+            saw_reasoning_channel: false,
             pending_finish: None,
             finished: false,
         }
@@ -130,15 +137,28 @@ impl Pipeline {
 
         for choice in chunk.choices {
             if let Some(delta) = choice.delta {
-                if let Some(r) = delta.reasoning_content {
-                    if !r.is_empty() {
-                        self.queue.push_back(Ok(StreamDelta::Reasoning(r)));
+                if let Some(r) = delta.reasoning_content.filter(|r| !r.is_empty()) {
+                    if !self.saw_reasoning_channel {
+                        // First reasoning chunk: trust the server's channel from
+                        // here on. Flush anything the inline splitter was
+                        // holding back as visible text.
+                        self.saw_reasoning_channel = true;
+                        self.flush_splitter();
                     }
+                    self.queue.push_back(Ok(StreamDelta::Reasoning(r)));
                 }
                 if let Some(content) = delta.content {
-                    let mut out = Vec::new();
-                    self.splitter.feed(&content, &mut out);
-                    self.queue.extend(out.into_iter().map(Ok));
+                    if self.saw_reasoning_channel {
+                        // Dedicated reasoning channel in use: don't second-guess
+                        // the visible text (a literal `<think>` here is content).
+                        if !content.is_empty() {
+                            self.queue.push_back(Ok(StreamDelta::Text(content)));
+                        }
+                    } else {
+                        let mut out = Vec::new();
+                        self.splitter.feed(&content, &mut out);
+                        self.queue.extend(out.into_iter().map(Ok));
+                    }
                 }
                 for tc in delta.tool_calls.unwrap_or_default() {
                     let (name, fragment) = match tc.function {
@@ -284,7 +304,7 @@ mod tests {
         futures::executor::block_on(deltas_from_bytes(bytes).collect())
     }
 
-    fn run(input: &'static str) -> Vec<Result<StreamDelta, ProviderError>> {
+    pub(super) fn run(input: &'static str) -> Vec<Result<StreamDelta, ProviderError>> {
         run_chunks(vec![input])
     }
 
@@ -303,7 +323,7 @@ mod tests {
         }
     }
 
-    fn assert_stream(out: &[Result<StreamDelta, ProviderError>], expected: &[&str]) {
+    pub(super) fn assert_stream(out: &[Result<StreamDelta, ProviderError>], expected: &[&str]) {
         let rendered: Vec<String> = out.iter().map(show).collect();
         assert_eq!(rendered, expected);
     }
@@ -576,5 +596,47 @@ mod tests {
         assert_eq!(map_finish_reason("tool"), FinishReason::ToolCalls);
         assert_eq!(map_finish_reason("length"), FinishReason::Length);
         assert_eq!(map_finish_reason("error"), FinishReason::Other("error".into()));
+    }
+}
+
+#[cfg(test)]
+mod think_gating_regressions {
+    use super::tests::*;
+
+    /// #7: when the server uses a dedicated reasoning channel, a literal
+    /// `<think>` the model writes in VISIBLE content must NOT be stripped.
+    #[test]
+    fn literal_think_in_content_survives_when_reasoning_channel_present() {
+        let out = run(concat!(
+            r#"data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"content":"Use the <think> tag like <think>X</think>."}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        ));
+        assert_stream(
+            &out,
+            &[
+                "R:hmm",
+                "T:Use the <think> tag like <think>X</think>.",
+                "D:Some(Stop)",
+            ],
+        );
+    }
+
+    /// #7 control: with NO reasoning channel, inline `<think>` is still split
+    /// out (the last-resort path for R1-distill-style leakage).
+    #[test]
+    fn inline_think_still_split_without_reasoning_channel() {
+        let out = run(concat!(
+            r#"data: {"choices":[{"delta":{"content":"<think>planning</think>Answer."}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        ));
+        assert_stream(&out, &["R:planning", "T:Answer.", "D:Some(Stop)"]);
     }
 }

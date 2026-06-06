@@ -24,7 +24,6 @@ use crate::types::TokenUsage;
 /// `RecvError::Lagged` and recover via `snapshot()`.
 pub const EVENT_CAPACITY: usize = 2048;
 pub const COMMAND_CAPACITY: usize = 64;
-pub(crate) const RUNNER_QUEUE: usize = 8;
 
 /// A resolved-by-the-human reply slot.
 pub(crate) enum PendingReply {
@@ -130,7 +129,7 @@ pub(crate) async fn router_task(
     mut commands: mpsc::Receiver<AgentCommand>,
     shared: Arc<Shared>,
     sink: EventSink,
-    runner_tx: mpsc::Sender<RunnerMsg>,
+    runner_tx: mpsc::UnboundedSender<RunnerMsg>,
     session_cancel: CancellationToken,
 ) {
     loop {
@@ -141,12 +140,12 @@ pub(crate) async fn router_task(
         };
         let Some(cmd) = cmd else {
             // All handles dropped: drain into shutdown.
-            let _ = runner_tx.send(RunnerMsg::Shutdown).await;
+            let _ = runner_tx.send(RunnerMsg::Shutdown);
             break;
         };
         match cmd {
             AgentCommand::UserMessage { text } => {
-                if runner_tx.send(RunnerMsg::User(text)).await.is_err() {
+                if runner_tx.send(RunnerMsg::User(text)).is_err() {
                     sink.emit(AgentEvent::Error {
                         message: "agent loop is no longer running".to_string(),
                         recoverable: false,
@@ -187,13 +186,13 @@ pub(crate) async fn router_task(
             },
             AgentCommand::Cancel => shared.cancel_turn(),
             AgentCommand::SetMode { mode } => {
-                if runner_tx.send(RunnerMsg::SetMode(mode)).await.is_err() {
+                if runner_tx.send(RunnerMsg::SetMode(mode)).is_err() {
                     break;
                 }
             }
             AgentCommand::Shutdown => {
                 shared.cancel_turn();
-                let _ = runner_tx.send(RunnerMsg::Shutdown).await;
+                let _ = runner_tx.send(RunnerMsg::Shutdown);
                 session_cancel.cancel();
                 break;
             }

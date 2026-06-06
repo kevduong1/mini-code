@@ -144,15 +144,17 @@ async fn tool_roundtrip_through_real_stack() {
     assert!(outcome.usage.total() > 0);
 
     // The second request's transcript must carry the REAL tool result.
-    let captured = bodies.lock().unwrap();
-    assert_eq!(captured.len(), 2);
-    assert!(
-        captured[1].contains("salutations from disk"),
-        "tool result missing from follow-up request: {}",
-        captured[1]
-    );
-    // And the wire format must be OpenAI-shaped: arguments as a string.
-    assert!(captured[1].contains(r#""role":"tool""#), "{}", captured[1]);
+    {
+        let captured = bodies.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(
+            captured[1].contains("salutations from disk"),
+            "tool result missing from follow-up request: {}",
+            captured[1]
+        );
+        // And the wire format must be OpenAI-shaped: arguments as a string.
+        assert!(captured[1].contains(r#""role":"tool""#), "{}", captured[1]);
+    }
 
     session.handle.shutdown().await.unwrap();
 }
@@ -220,13 +222,15 @@ async fn subagent_chain_through_real_stack() {
     );
 
     // Subagent lifecycle: started -> nested events -> finished with preview.
-    let seen = seen.lock().unwrap();
-    assert!(seen.iter().any(|e| e.starts_with("started:sub-")), "{seen:?}");
-    assert!(seen.iter().any(|e| e.starts_with("nested:sub-")), "{seen:?}");
-    assert!(
-        seen.iter().any(|e| e.starts_with("finished:sub-") && e.contains("child says")),
-        "{seen:?}"
-    );
+    {
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|e| e.starts_with("started:sub-")), "{seen:?}");
+        assert!(seen.iter().any(|e| e.starts_with("nested:sub-")), "{seen:?}");
+        assert!(
+            seen.iter().any(|e| e.starts_with("finished:sub-") && e.contains("child says")),
+            "{seen:?}"
+        );
+    }
 
     session.handle.shutdown().await.unwrap();
 }

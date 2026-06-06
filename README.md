@@ -97,7 +97,7 @@ handle.commands.send(AgentCommand::UserMessage { text }).await?;
 // fell behind? handle.snapshot() -> full replayable state, resume at .seq
 ```
 
-Everything the TUI renders — streaming deltas, tool lifecycles, approval round-trips, nested subagent trees — arrives on that one event stream, JSON-stable (`#[non_exhaustive]`, additive-only, snapshot-tested). A websocket frontend is a ~10-line `select!` loop; the TUI ↔ core boundary is Cargo-enforced (`mini-tui` depends on `mini-core` alone), so the proof it's sufficient never rots.
+Everything the TUI renders — streaming deltas, tool lifecycles, approval round-trips, subagent events — arrives on that one event stream, JSON-stable (`#[non_exhaustive]`, additive-only, snapshot-tested). Subagent activity is carried with full fidelity as nested `SubagentEvent`s for frontends that want to draw the whole tree; the resync snapshot summarises each subagent as one cell (the bundled TUI shows the summary). A websocket frontend is a ~10-line `select!` loop; the TUI ↔ core boundary is Cargo-enforced (`mini-tui` depends on `mini-core` alone), so the proof it's sufficient never rots.
 
 ## Workspace
 

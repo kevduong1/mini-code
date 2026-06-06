@@ -11,10 +11,10 @@
 //! the output preserved. Output shaping is TAIL-biased: errors live at the
 //! end of command output.
 //!
-//! After a command whose first word is a package manager
-//! (npm|pnpm|yarn|bun|pip|pip3|uv|cargo|composer|bundle) the optional
-//! `refresh_hook` fires best-effort — the integrator wires it to
-//! `SearchIndex::refresh()` for watcher-overflow recovery.
+//! After a package-manager command that likely changed the file tree
+//! (install/add/remove/new — NOT read-only ones like `cargo build`/`npm
+//! test`) the optional `refresh_hook` fires best-effort — the integrator
+//! wires it to `SearchIndex::refresh()` for watcher-overflow recovery.
 
 use std::process::Stdio;
 use std::sync::Arc;
@@ -239,10 +239,30 @@ fn kill_group(pid: Option<u32>) {
     let _ = pid;
 }
 
+/// Subcommands that don't change the indexed source tree — a full rescan
+/// after them is pure waste (`cargo build`, `npm test`, `cargo clippy`...).
+const NON_MUTATING_SUBCOMMANDS: &[&str] = &[
+    "build", "b", "test", "t", "check", "c", "run", "r", "clippy", "fmt",
+    "doc", "bench", "clean", "tree", "fix", "lint", "audit", "outdated",
+    "list", "ls", "start", "dev", "exec", "version", "--version", "help",
+];
+
+/// True when a finished command likely changed the file tree (or churned the
+/// watcher) enough to warrant a search-index rescan. Requires a known package
+/// manager AND a subcommand that isn't obviously read-only/build-only.
 fn is_package_manager(cmd: &str) -> bool {
-    let first = cmd.split_whitespace().next().unwrap_or("");
+    let mut tokens = cmd.split_whitespace();
+    let first = tokens.next().unwrap_or("");
     let base = first.rsplit('/').next().unwrap_or(first);
-    PACKAGE_MANAGERS.contains(&base)
+    if !PACKAGE_MANAGERS.contains(&base) {
+        return false;
+    }
+    match tokens.next() {
+        // install/add/remove/new/... change the tree or flood the watcher.
+        Some(sub) => !NON_MUTATING_SUBCOMMANDS.contains(&sub),
+        // Bare invocation (e.g. `yarn` == `yarn install`): refresh.
+        None => true,
+    }
 }
 
 /// Append a status/corrective line after the (tail-biased) output.
@@ -463,7 +483,13 @@ mod tests {
         assert!(is_package_manager("npm install"));
         assert!(is_package_manager("/usr/local/bin/cargo add serde"));
         assert!(is_package_manager("uv pip install requests"));
+        assert!(is_package_manager("yarn")); // bare == install
         assert!(!is_package_manager("echo npm"));
         assert!(!is_package_manager(""));
+        // Build/test/check don't touch the indexed tree: no rescan.
+        assert!(!is_package_manager("cargo build"));
+        assert!(!is_package_manager("cargo test"));
+        assert!(!is_package_manager("cargo clippy --all-targets"));
+        assert!(!is_package_manager("npm test"));
     }
 }

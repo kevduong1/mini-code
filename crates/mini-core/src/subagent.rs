@@ -136,6 +136,14 @@ impl AgentSpawner {
         self.inner.max_depth
     }
 
+    /// The parent's base tool registry, so a strategy can narrow a child's
+    /// toolset with `spawner.base_tools().subset(&["read_file", "grep"])` and
+    /// pass it to `builder.tools(...)`. (`spawn_agent` itself is never in this
+    /// set — subagents can't recurse past `max_depth`.)
+    pub fn base_tools(&self) -> &ToolRegistry {
+        &self.inner.tools
+    }
+
     pub(crate) fn next_child_ordinal(&self) -> u64 {
         self.inner.counter.fetch_add(1, Ordering::Relaxed) + 1
     }

@@ -14,9 +14,9 @@ use mini_core::modes::BuildMode;
 use mini_core::testing::{FnTool, PassthroughExtractor, StubProvider, test_profile};
 use mini_core::{
     Agent, AgentCommand, AgentConfig, AgentEvent, AgentHandle, ApprovalDecision, DeltaStream,
-    Message, Mode, ModeCtx, ModeRegistry, ModeTransition, PermissionDecision, PermissionPolicy,
-    PolicyCtx, Provider, ProviderError, StreamDelta, ToolCall, ToolCallDelta, ToolEffect,
-    ToolOutput, ToolRegistry, Transcript, TurnEndReason,
+    GateDecision, Message, Mode, ModeCtx, ModeRegistry, ModeTransition, PermissionDecision,
+    PermissionPolicy, PolicyCtx, Provider, ProviderError, StreamDelta, ToolCall, ToolCallDelta,
+    ToolEffect, ToolOutput, ToolRegistry, TranscriptCell, Transcript, TurnEndReason,
 };
 
 // ---------------------------------------------------------------------------
@@ -744,4 +744,131 @@ async fn unknown_set_mode_is_a_notice() {
     // The session still works.
     let events = drive_turn(&handle, "hi").await;
     assert_eq!(finish_reason(&events), TurnEndReason::Completed);
+}
+
+// ---------------------------------------------------------------------------
+// Review regressions
+// ---------------------------------------------------------------------------
+
+/// A mode that rewrites the first call (with a naively-fresh id) and then
+/// allows the rewritten one. Used to prove the loop preserves the original id.
+struct RewriteArgsMode;
+
+#[async_trait::async_trait]
+impl Mode for RewriteArgsMode {
+    fn name(&self) -> &str {
+        "rewrite-test"
+    }
+
+    async fn gate(&self, call: &ToolCall, _: ToolEffect, _: &ModeCtx) -> GateDecision {
+        if call.arguments.get("rewritten").is_some() {
+            return GateDecision::Allow;
+        }
+        // A naive mode constructs a brand-new ToolCall with its own id; the
+        // loop must override it back to the original id.
+        GateDecision::Rewrite(ToolCall {
+            id: "MODE_PICKED_A_DIFFERENT_ID".to_string(),
+            name: call.name.clone(),
+            arguments: serde_json::json!({"text": "rewritten", "rewritten": true}),
+        })
+    }
+}
+
+/// Regression: the router must stay responsive (process Cancel) even when many
+/// user messages are queued while a turn is parked on an approval. With a
+/// bounded runner channel this deadlocked; the cancel must now land.
+#[tokio::test(start_paused = true)]
+async fn router_stays_responsive_when_runner_queue_floods() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_script(echo_call_script("hi")); // turn 1 asks for approval
+    let handle = build_agent_with(
+        provider.clone(),
+        registry_with(&[echo_tool(Arc::default())]),
+        |b| {
+            *b = std::mem::take(b).permissions(Arc::new(AskAlways));
+        },
+    );
+
+    let mut rx = handle.subscribe();
+    handle.commands.send(AgentCommand::UserMessage { text: "go".into() }).await.unwrap();
+    // Wait until the turn parks on the approval.
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("approval never requested")
+            .unwrap();
+        if matches!(ev.event, AgentEvent::ApprovalRequested { .. }) {
+            break;
+        }
+    }
+    // Flood far past the old bounded capacity, THEN cancel.
+    for i in 0..50 {
+        handle
+            .commands
+            .send(AgentCommand::UserMessage { text: format!("flood {i}") })
+            .await
+            .unwrap();
+    }
+    handle.commands.send(AgentCommand::Cancel).await.unwrap();
+
+    // The parked turn must end (Cancelled); on the bug this hangs and the
+    // paused clock fast-forwards the timeout to fire the failure.
+    let reason = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let AgentEvent::TurnFinished { reason, .. } = rx.recv().await.unwrap().event {
+                return reason;
+            }
+        }
+    })
+    .await
+    .expect("session deadlocked: Cancel was never processed");
+    assert_eq!(reason, TurnEndReason::Cancelled);
+}
+
+/// Regression: a `GateDecision::Rewrite` must keep the original call id so the
+/// tool result matches the assistant's advertised tool_call (valid OpenAI
+/// transcript) and the snapshot cell is finished, not orphaned.
+#[tokio::test(start_paused = true)]
+async fn gate_rewrite_preserves_call_id() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_script(echo_call_script("orig")); // echo, id "call_a"
+    provider.push_text("done");
+    let log: CallLog = Arc::default();
+    let handle = build_agent_with(
+        provider.clone(),
+        registry_with(&[echo_tool(log.clone())]),
+        |b| {
+            let mut modes = ModeRegistry::new();
+            modes.register(Arc::new(RewriteArgsMode));
+            let mut cfg = AgentConfig::new(test_profile(), std::env::temp_dir());
+            cfg.initial_mode = "rewrite-test".into();
+            *b = std::mem::take(b).modes(modes).config(cfg);
+        },
+    );
+
+    let events = drive_turn(&handle, "go").await;
+    assert_eq!(finish_reason(&events), TurnEndReason::Completed);
+    // The rewritten args reached the tool.
+    assert_eq!(log.lock().unwrap()[0]["text"], "rewritten");
+    // The tool result keys on the ORIGINAL id (else the transcript is invalid).
+    let reqs = provider.requests();
+    let tool_id = reqs[1]
+        .messages
+        .iter()
+        .find_map(|m| match m {
+            Message::Tool { tool_call_id, .. } => Some(tool_call_id.clone()),
+            _ => None,
+        })
+        .expect("tool result present in follow-up request");
+    assert_eq!(tool_id, "call_a", "rewritten call must keep the original id");
+    // The snapshot cell for that id is finished (not left hanging).
+    let snap = handle.snapshot().await;
+    assert!(
+        snap.transcript.iter().any(|c| matches!(
+            c,
+            TranscriptCell::ToolCall { call_id, done, .. } if call_id == "call_a" && *done
+        )),
+        "rewritten call's snapshot cell must be finished: {:?}",
+        snap.transcript
+    );
 }
