@@ -29,6 +29,10 @@ figment = { version = "0.10", features = ["toml", "env"] }
 clap = { version = "4", features = ["derive", "env"] }
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
+# Multiline input editor: the ratatui-org fork of tui-textarea. 0.9 builds
+# against the ratatui 0.30 workspace-split crates (the original tui-textarea
+# 0.7 pins ratatui 0.29 and does not resolve here).
+ratatui-textarea = "0.9"
 fff-search = "=0.9.1"
 globset = "0.4"
 regex = "1"
