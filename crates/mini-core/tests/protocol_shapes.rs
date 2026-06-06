@@ -1,0 +1,161 @@
+//! Protocol JSON snapshot tests. These shapes are the contract a future
+//! embedding frontend codes against — they may gain fields/variants but an
+//! existing assertion changing is a BREAKING change. Don't "fix" a failing
+//! test here by editing the expectation; fix the code (or bump the protocol
+//! version deliberately).
+
+use mini_core::protocol::*;
+use mini_core::tool::ToolEffect;
+use mini_core::types::{TokenUsage, ToolCall};
+use serde_json::json;
+
+fn shape(ev: AgentEvent) -> serde_json::Value {
+    serde_json::to_value(SessionEvent { seq: 7, event: ev }).unwrap()
+}
+
+#[test]
+fn session_ready_shape() {
+    assert_eq!(
+        shape(AgentEvent::SessionReady {
+            model: "qwen2.5-coder:7b".into(),
+            mode: "build".into(),
+            cwd: "/work".into(),
+        }),
+        json!({"seq": 7, "type": "session_ready", "model": "qwen2.5-coder:7b",
+               "mode": "build", "cwd": "/work"})
+    );
+}
+
+#[test]
+fn assistant_delta_shape() {
+    assert_eq!(
+        shape(AgentEvent::AssistantDelta { turn: TurnId(3), text: "hi".into() }),
+        json!({"seq": 7, "type": "assistant_delta", "turn": 3, "text": "hi"})
+    );
+}
+
+#[test]
+fn tool_call_pending_shape() {
+    assert_eq!(
+        shape(AgentEvent::ToolCallPending {
+            turn: TurnId(1),
+            call: ToolCall {
+                id: "call_0".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "src/main.rs"}),
+            },
+            effect: ToolEffect::ReadOnly,
+            via: "native".into(),
+        }),
+        json!({"seq": 7, "type": "tool_call_pending", "turn": 1,
+               "call": {"id": "call_0", "name": "read_file",
+                        "arguments": {"path": "src/main.rs"}},
+               "effect": "read_only", "via": "native"})
+    );
+}
+
+#[test]
+fn approval_roundtrip_shapes() {
+    assert_eq!(
+        shape(AgentEvent::ApprovalResolved {
+            id: ApprovalId(2),
+            decision: ApprovalDecision::DenyWithMessage("use rg instead".into()),
+        }),
+        json!({"seq": 7, "type": "approval_resolved", "id": 2,
+               "decision": {"deny_with_message": "use rg instead"}})
+    );
+    let cmd: AgentCommand = serde_json::from_value(json!({
+        "type": "approve", "id": 2, "decision": "approve_session"
+    }))
+    .unwrap();
+    assert!(matches!(
+        cmd,
+        AgentCommand::Approve { id: ApprovalId(2), decision: ApprovalDecision::ApproveSession }
+    ));
+}
+
+#[test]
+fn subagent_nesting_shape() {
+    assert_eq!(
+        shape(AgentEvent::SubagentEvent {
+            agent: AgentId("sub-1".into()),
+            event: Box::new(AgentEvent::AssistantDelta { turn: TurnId(0), text: "x".into() }),
+        }),
+        json!({"seq": 7, "type": "subagent_event", "agent": "sub-1",
+               "event": {"type": "assistant_delta", "turn": 0, "text": "x"}})
+    );
+}
+
+#[test]
+fn turn_finished_and_usage_shapes() {
+    assert_eq!(
+        shape(AgentEvent::TurnFinished { turn: TurnId(4), reason: TurnEndReason::Completed }),
+        json!({"seq": 7, "type": "turn_finished", "turn": 4, "reason": "completed"})
+    );
+    assert_eq!(
+        shape(AgentEvent::Usage {
+            turn: TurnId(4),
+            usage: TokenUsage { prompt_tokens: 100, completion_tokens: 20 },
+            estimated: true,
+        }),
+        json!({"seq": 7, "type": "usage", "turn": 4,
+               "usage": {"prompt_tokens": 100, "completion_tokens": 20}, "estimated": true})
+    );
+}
+
+#[test]
+fn user_command_deserializes_from_frontend_json() {
+    let cmd: AgentCommand =
+        serde_json::from_str(r#"{"type": "user_message", "text": "fix the bug"}"#).unwrap();
+    assert!(matches!(cmd, AgentCommand::UserMessage { text } if text == "fix the bug"));
+}
+
+#[test]
+fn snapshot_reducer_reproduces_stream() {
+    // The reducer invariant: fold(events) == state, including mid-stream cells.
+    let mut snap = SessionSnapshot::default();
+    let events = [
+        AgentEvent::SessionReady { model: "m".into(), mode: "build".into(), cwd: "/w".into() },
+        AgentEvent::TurnStarted { turn: TurnId(1) },
+        AgentEvent::UserMessage { turn: TurnId(1), text: "list files".into() },
+        AgentEvent::AssistantDelta { turn: TurnId(1), text: "Sure, ".into() },
+        AgentEvent::AssistantDelta { turn: TurnId(1), text: "listing.".into() },
+        AgentEvent::AssistantMessage { turn: TurnId(1), text: "Sure, listing.".into() },
+        AgentEvent::ToolCallPending {
+            turn: TurnId(1),
+            call: ToolCall { id: "c1".into(), name: "ls".into(), arguments: json!({}) },
+            effect: ToolEffect::ReadOnly,
+            via: "native".into(),
+        },
+        AgentEvent::ToolCallStarted { call_id: "c1".into() },
+        AgentEvent::ToolCallFinished {
+            call_id: "c1".into(),
+            output: "a.rs\nb.rs".into(),
+            is_error: false,
+            truncated: false,
+            duration_ms: 3,
+        },
+        AgentEvent::TurnFinished { turn: TurnId(1), reason: TurnEndReason::Completed },
+    ];
+    for (i, ev) in events.iter().enumerate() {
+        snap.apply(i as u64 + 1, ev);
+    }
+    assert_eq!(snap.seq, 10);
+    assert!(!snap.turn_active);
+    assert_eq!(snap.transcript.len(), 3); // user, assistant, tool call
+    match &snap.transcript[1] {
+        TranscriptCell::Assistant { text, done } => {
+            assert_eq!(text, "Sure, listing.");
+            assert!(done);
+        }
+        other => panic!("unexpected cell {other:?}"),
+    }
+    match &snap.transcript[2] {
+        TranscriptCell::ToolCall { output, done, is_error, .. } => {
+            assert_eq!(output, "a.rs\nb.rs");
+            assert!(done);
+            assert!(!is_error);
+        }
+        other => panic!("unexpected cell {other:?}"),
+    }
+}

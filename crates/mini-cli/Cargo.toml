@@ -1,0 +1,28 @@
+[package]
+name = "mini-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "mini-code: a coding agent harness tuned for small models"
+
+[[bin]]
+name = "mini-code"
+path = "src/main.rs"
+
+[dependencies]
+mini-core = { workspace = true }
+mini-provider-openai = { workspace = true }
+mini-tools = { workspace = true }
+mini-tui = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+figment = { workspace = true }
+directories = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

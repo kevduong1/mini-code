@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+
+[workspace.dependencies]
+mini-core = { path = "crates/mini-core" }
+mini-provider-openai = { path = "crates/mini-provider-openai" }
+mini-tools = { path = "crates/mini-tools" }
+mini-tui = { path = "crates/mini-tui" }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util", "signal"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures = "0.3"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+indexmap = "2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+eventsource-stream = "0.2"
+figment = { version = "0.10", features = ["toml", "env"] }
+clap = { version = "4", features = ["derive", "env"] }
+ratatui = "0.30"
+crossterm = { version = "0.29", features = ["event-stream"] }
+fff-search = "=0.9.1"
+globset = "0.4"
+regex = "1"
+walkdir = "2"
+directories = "6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
