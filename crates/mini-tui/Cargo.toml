@@ -16,3 +16,4 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
+ratatui-textarea = { workspace = true }
