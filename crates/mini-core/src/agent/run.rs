@@ -77,7 +77,7 @@ use crate::permission::{PermissionDecision, PermissionPolicy, PolicyCtx};
 use crate::protocol::{AgentEvent, ApprovalDecision, ApprovalId, TurnEndReason, TurnId};
 use crate::provider::{CompletionRequest, DeltaStream, Provider, ProviderError, StreamDelta};
 use crate::tool::{ToolCtx, ToolEffect, ToolRegistry, ToolSpec};
-use crate::types::{Message, TokenUsage, ToolCall};
+use crate::types::{FinishReason, Message, TokenUsage, ToolCall};
 
 /// Pre-token retries after the initial attempt (1s/2s/4s backoff).
 const MAX_RETRIES: u32 = 3;
@@ -338,6 +338,17 @@ impl Runner {
             });
             self.sink
                 .emit(AgentEvent::AssistantMessage { turn, text: extracted.cleaned_text.clone() });
+
+            // A `Length` finish means the server cut the model off at its token
+            // cap — the reply (or a tool call's arguments) may be truncated.
+            // Surface it rather than ending the turn as if it were complete.
+            if matches!(raw.finish_reason, Some(FinishReason::Length)) {
+                self.sink.emit(AgentEvent::Notice {
+                    text: "the model hit its max output length; the reply may be truncated \
+                           (raise max_tokens or context_window)"
+                        .to_string(),
+                });
+            }
 
             let mode_ctx = self.mode_ctx(&cancel);
 
