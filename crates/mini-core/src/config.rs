@@ -43,6 +43,10 @@ pub struct ModelProfile {
     pub send_stream_options: bool,
     #[serde(default = "d_max_tool_turns")]
     pub max_tool_turns: u32,
+    /// Identical (name, args) executions allowed per turn before the loop
+    /// guard skips the call with a corrective nudge.
+    #[serde(default = "d_loop_guard_limit")]
+    pub loop_guard_limit: u32,
 }
 
 impl ModelProfile {
@@ -69,6 +73,9 @@ fn d_extractors() -> Vec<String> {
 }
 fn d_max_tool_turns() -> u32 {
     24
+}
+fn d_loop_guard_limit() -> u32 {
+    2
 }
 
 /// Fully resolved per-agent configuration (what the builder consumes).
@@ -126,6 +133,9 @@ pub struct Config {
     pub prompt: PromptConfig,
     #[serde(default)]
     pub tools: ToolsConfig,
+    /// Context-window management (elision + compaction thresholds).
+    #[serde(default)]
+    pub context: ContextPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

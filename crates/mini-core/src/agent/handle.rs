@@ -121,6 +121,8 @@ impl EventSink {
 pub(crate) enum RunnerMsg {
     User(String),
     SetMode(String),
+    NewSession,
+    Compact,
     Shutdown,
 }
 
@@ -187,6 +189,16 @@ pub(crate) async fn router_task(
             AgentCommand::Cancel => shared.cancel_turn(),
             AgentCommand::SetMode { mode } => {
                 if runner_tx.send(RunnerMsg::SetMode(mode)).is_err() {
+                    break;
+                }
+            }
+            AgentCommand::NewSession => {
+                if runner_tx.send(RunnerMsg::NewSession).is_err() {
+                    break;
+                }
+            }
+            AgentCommand::Compact => {
+                if runner_tx.send(RunnerMsg::Compact).is_err() {
                     break;
                 }
             }

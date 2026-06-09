@@ -8,9 +8,12 @@ pub mod chat;
 pub mod status;
 pub mod toolcall;
 
+use mini_core::slash;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 
 use crate::app::AppState;
 
@@ -18,19 +21,52 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
     let area = frame.area();
     // The input bar grows with its content (1..=5 text rows + border).
     let input_rows = (app.editor.line_count() as u16).clamp(1, 5);
-    let [chat_area, input_area, status_area] = Layout::vertical([
+    let banner = banner_lines(app);
+    let [chat_area, banner_area, input_area, status_area] = Layout::vertical([
         Constraint::Min(1),
+        Constraint::Length(banner.len() as u16),
         Constraint::Length(input_rows + 2),
         Constraint::Length(1),
     ])
     .areas(area);
 
     chat::draw(frame, chat_area, app);
+    if !banner.is_empty() {
+        frame.render_widget(Paragraph::new(banner), banner_area);
+    }
     draw_input(frame, input_area, app);
     status::draw(frame, status_area, app);
 
     if let Some(pending) = app.snapshot.pending.clone() {
         approval::draw_modal(frame, area, app, &pending);
+    }
+}
+
+/// The dim strip above the input bar: a live command hint while the input
+/// is a single `/`-prefixed token, else any pending local flash (the /help
+/// listing, unknown-command errors). Empty = no strip.
+fn banner_lines(app: &AppState) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let text = app.editor.text();
+    if let Some(token) = text.strip_prefix('/')
+        && !token.contains(char::is_whitespace)
+        && !token.contains('/')
+    {
+        let hits = slash::matching(token);
+        if !hits.is_empty() {
+            let hint = hits
+                .iter()
+                .map(|c| format!("{} {}", c.usage, c.describe))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            return vec![Line::styled(format!(" {hint}"), dim)];
+        }
+    }
+    match &app.flash {
+        Some(msg) => {
+            msg.lines().take(6).map(|l| Line::styled(format!(" {l}"), dim)).collect()
+        }
+        None => Vec::new(),
     }
 }
 

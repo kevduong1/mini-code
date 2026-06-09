@@ -278,3 +278,43 @@ fn input_editor_text_is_rendered() {
     let screen = render(&mut app, 80, 24);
     assert!(screen.contains("draft message"), "editor content missing:\n{screen}");
 }
+
+#[test]
+fn slash_prefix_shows_command_hint_row() {
+    let mut app = app_with(vec![ready()]);
+    app.editor.set_text("/c");
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.contains("/compact"), "hint row missing:\n{screen}");
+    assert!(
+        screen.contains("summarize older context"),
+        "hint description missing:\n{screen}"
+    );
+    // A path is not a command: no hint.
+    app.editor.set_text("/usr/bin/ls");
+    let screen = render(&mut app, 80, 24);
+    assert!(!screen.contains("summarize older context"), "hint should hide:\n{screen}");
+}
+
+#[test]
+fn flash_renders_above_input_bar() {
+    let mut app = app_with(vec![ready()]);
+    app.flash = Some("unknown command '/typo' — try /help".into());
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.contains("unknown command '/typo'"), "flash missing:\n{screen}");
+}
+
+#[test]
+fn session_cleared_empties_rendered_transcript() {
+    let turn = TurnId(1);
+    let mut app = app_with(vec![
+        ready(),
+        AgentEvent::TurnStarted { turn },
+        AgentEvent::UserMessage { turn, text: "old talk".into() },
+        AgentEvent::AssistantMessage { turn, text: "old reply".into() },
+        AgentEvent::TurnFinished { turn, reason: mini_core::protocol::TurnEndReason::Completed },
+        AgentEvent::SessionCleared,
+    ]);
+    let screen = render(&mut app, 80, 24);
+    assert!(!screen.contains("old talk"), "cleared text still rendered:\n{screen}");
+    assert!(screen.contains("session cleared"), "notice missing:\n{screen}");
+}

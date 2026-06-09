@@ -38,6 +38,7 @@ pub mod policies;
 pub mod prompt;
 pub mod protocol;
 pub mod provider;
+pub mod slash;
 pub mod subagent;
 pub mod subagents;
 pub mod testing;

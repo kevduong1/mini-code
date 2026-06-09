@@ -52,8 +52,15 @@ pub fn test_profile() -> ModelProfile {
 /// `[Text("done"), Done]`. Records every request for assertions.
 #[derive(Default)]
 pub struct StubProvider {
-    scripts: Mutex<VecDeque<Vec<Result<StreamDelta, ProviderError>>>>,
+    scripts: Mutex<VecDeque<Script>>,
     requests: Mutex<Vec<CompletionRequest>>,
+}
+
+struct Script {
+    deltas: Vec<Result<StreamDelta, ProviderError>>,
+    /// After the deltas the stream hangs forever instead of ending —
+    /// drives cancel-mid-stream tests.
+    hang: bool,
 }
 
 impl StubProvider {
@@ -63,7 +70,12 @@ impl StubProvider {
 
     /// Queue one model "hop" worth of deltas.
     pub fn push_script(&self, deltas: Vec<Result<StreamDelta, ProviderError>>) {
-        self.scripts.lock().expect("scripts lock").push_back(deltas);
+        self.scripts.lock().expect("scripts lock").push_back(Script { deltas, hang: false });
+    }
+
+    /// Queue a hop that streams the deltas then hangs until cancelled.
+    pub fn push_hanging(&self, deltas: Vec<Result<StreamDelta, ProviderError>>) {
+        self.scripts.lock().expect("scripts lock").push_back(Script { deltas, hang: true });
     }
 
     /// Convenience: a hop that streams text then finishes.
@@ -92,18 +104,19 @@ impl Provider for StubProvider {
         _cancel: CancellationToken,
     ) -> Result<DeltaStream, ProviderError> {
         self.requests.lock().expect("requests lock").push(req);
-        let deltas = self
-            .scripts
-            .lock()
-            .expect("scripts lock")
-            .pop_front()
-            .unwrap_or_else(|| {
-                vec![
+        let script =
+            self.scripts.lock().expect("scripts lock").pop_front().unwrap_or_else(|| Script {
+                deltas: vec![
                     Ok(StreamDelta::Text("done".to_string())),
                     Ok(StreamDelta::Done { finish_reason: None }),
-                ]
+                ],
+                hang: false,
             });
-        Ok(futures::stream::iter(deltas).boxed())
+        if script.hang {
+            Ok(futures::stream::iter(script.deltas).chain(futures::stream::pending()).boxed())
+        } else {
+            Ok(futures::stream::iter(script.deltas).boxed())
+        }
     }
 }
 

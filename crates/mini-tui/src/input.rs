@@ -7,7 +7,9 @@
 //! 4. a pending modal (approval keys y/a/n/m, question digits/free text)
 //! 5. Shift+Tab — cycle modes via `SetMode`
 //! 6. Esc — cancel the running turn; idle with no modal: clear the input
-//! 7. Enter — submit (Alt+Enter / Shift+Enter insert a newline)
+//! 7. Enter — submit (Alt+Enter / Shift+Enter insert a newline); slash
+//!    commands (`/new`, `/compact`, `/help`, `/quit`) parse via
+//!    `mini_core::slash` instead of becoming user messages
 //! 8. Up/Down at the buffer edge — input history
 //! 9. everything else — the multiline editor (ratatui-textarea)
 //!
@@ -16,6 +18,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use mini_core::protocol::{AgentCommand, ApprovalDecision, ApprovalId, PendingInteraction};
+use mini_core::slash;
 use ratatui::style::Style;
 use ratatui_textarea::{CursorMove, TextArea};
 
@@ -144,6 +147,7 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> Option<AgentCommand> {
             return Some(AgentCommand::Cancel);
         }
         app.editor.clear();
+        app.flash = None;
         return None;
     }
 
@@ -161,7 +165,22 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> Option<AgentCommand> {
         app.history_stash.clear();
         app.editor.clear();
         app.scroll_up = 0; // submitting re-sticks the view to the bottom
-        return Some(AgentCommand::UserMessage { text });
+        app.flash = None;
+        // Slash commands (mini_core::slash) — shared parsing, so any
+        // frontend behaves identically. The core stays authoritative for
+        // agent-side validity (e.g. /new mid-turn gets a corrective Notice).
+        return match slash::parse(&text) {
+            slash::SlashOutcome::Text => Some(AgentCommand::UserMessage { text }),
+            slash::SlashOutcome::Command(cmd) => Some(cmd),
+            slash::SlashOutcome::Local(msg) => {
+                app.flash = Some(msg);
+                None
+            }
+            slash::SlashOutcome::Quit => {
+                app.should_quit = true;
+                None
+            }
+        };
     }
 
     // Up/Down at the buffer edge recall history; inside a multiline buffer
@@ -430,6 +449,63 @@ mod tests {
         assert!(matches!(
             cmd,
             Some(AgentCommand::Answer { text, .. }) if text == "src/lib.rs"
+        ));
+    }
+
+    #[test]
+    fn slash_new_submits_new_session_command() {
+        let mut app = app();
+        type_str(&mut app, "/new");
+        let cmd = handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(cmd, Some(AgentCommand::NewSession));
+        assert!(app.editor.is_empty());
+        assert_eq!(app.history, vec!["/new".to_string()], "commands are recallable");
+    }
+
+    #[test]
+    fn slash_compact_submits_compact_command() {
+        let mut app = app();
+        type_str(&mut app, "/compact");
+        assert_eq!(handle_key(&mut app, key(KeyCode::Enter)), Some(AgentCommand::Compact));
+    }
+
+    #[test]
+    fn slash_help_sets_flash_and_sends_nothing() {
+        let mut app = app();
+        type_str(&mut app, "/help");
+        assert!(handle_key(&mut app, key(KeyCode::Enter)).is_none());
+        let flash = app.flash.as_deref().expect("flash set");
+        assert!(flash.contains("/new"), "{flash}");
+        assert!(flash.contains("/compact"), "{flash}");
+        // Esc clears the flash.
+        assert!(handle_key(&mut app, key(KeyCode::Esc)).is_none());
+        assert!(app.flash.is_none());
+    }
+
+    #[test]
+    fn slash_quit_sets_should_quit() {
+        let mut app = app();
+        type_str(&mut app, "/quit");
+        assert!(handle_key(&mut app, key(KeyCode::Enter)).is_none());
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn slash_unknown_is_local_error_not_a_message() {
+        let mut app = app();
+        type_str(&mut app, "/typo");
+        assert!(handle_key(&mut app, key(KeyCode::Enter)).is_none());
+        assert!(app.flash.as_deref().unwrap_or("").contains("'/typo'"));
+    }
+
+    #[test]
+    fn path_like_input_is_a_normal_message() {
+        let mut app = app();
+        type_str(&mut app, "/usr/bin/ls is missing");
+        let cmd = handle_key(&mut app, key(KeyCode::Enter));
+        assert!(matches!(
+            cmd,
+            Some(AgentCommand::UserMessage { text }) if text == "/usr/bin/ls is missing"
         ));
     }
 

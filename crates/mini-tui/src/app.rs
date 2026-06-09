@@ -65,6 +65,10 @@ pub struct AppState {
     /// Free-text answer buffer for the question modal.
     pub question_input: String,
 
+    /// One-line local notice (slash command output like /help, never sent
+    /// to the agent). Cleared on the next submit or Esc.
+    pub flash: Option<String>,
+
     /// Spinner frame counter, advanced by the event-loop tick — never wall
     /// clock, so render tests are deterministic.
     pub tick: u64,
@@ -89,6 +93,7 @@ impl AppState {
             modes: opts.modes,
             deny_input: None,
             question_input: String::new(),
+            flash: None,
             tick: 0,
         }
     }
@@ -110,6 +115,10 @@ impl AppState {
         }
         if let AgentEvent::Usage { estimated: true, .. } = &ev.event {
             self.usage_estimated = true;
+        }
+        if let AgentEvent::SessionCleared = &ev.event {
+            // The reducer empties the transcript; re-stick the viewport.
+            self.scroll_up = 0;
         }
         self.snapshot.apply(ev.seq, &ev.event);
         self.after_state_change();

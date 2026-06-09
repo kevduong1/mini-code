@@ -39,7 +39,7 @@ impl Tool for FindFilesTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "find_files".to_string(),
-            description: "Fuzzily find files by name or path fragment.".to_string(),
+            description: "Find files by name or path fragment (fuzzy match).".to_string(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {

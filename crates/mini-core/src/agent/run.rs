@@ -68,6 +68,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::RunnerParts;
 use super::assemble::ToolCallAssembler;
+use crate::agent::compact;
 use crate::agent::handle::{EventSink, PendingReply, RunnerMsg, Shared};
 use crate::agent::transcript::Transcript;
 use crate::config::AgentConfig;
@@ -88,9 +89,6 @@ const MAX_GATE_REWRITES: u32 = 4;
 /// and tear down (kill a process group, forward Cancel to a subagent) before
 /// the turn stops waiting for it.
 const KILL_GRACE: Duration = Duration::from_secs(3);
-/// Identical (name, args) executions allowed per turn before the loop
-/// guard skips and corrects.
-const LOOP_GUARD_LIMIT: u32 = 2;
 
 /// The runner task: executes turns; the router (handle.rs) feeds it.
 pub(crate) async fn runner_task(parts: RunnerParts) {
@@ -121,6 +119,8 @@ pub(crate) async fn runner_task(parts: RunnerParts) {
         transcript: Transcript::new(),
         next_turn: 1,
         queued: VecDeque::new(),
+        last_prompt_tokens: 0,
+        compact_pending: false,
     };
 
     runner.sink.emit(AgentEvent::SessionReady {
@@ -150,6 +150,16 @@ pub(crate) async fn runner_task(parts: RunnerParts) {
                 }
             }
             RunnerMsg::SetMode(name) => runner.apply_set_mode(name),
+            RunnerMsg::NewSession => runner.apply_new_session(),
+            RunnerMsg::Compact => {
+                // Idle compaction: register a cancel token so the router's
+                // Cancel (Esc in the TUI) reaches the in-flight summary call.
+                let cancel = runner.session_cancel.child_token();
+                *runner.shared.turn_cancel.lock().expect("turn_cancel lock") =
+                    Some(cancel.clone());
+                runner.compact(&cancel, true).await;
+                *runner.shared.turn_cancel.lock().expect("turn_cancel lock") = None;
+            }
             RunnerMsg::Shutdown => return,
         }
     }
@@ -193,6 +203,12 @@ struct Runner {
     next_turn: u64,
     /// User messages that arrived mid-turn; run as turns once this one ends.
     queued: VecDeque<String>,
+    /// Last REAL prompt token count the server reported (0 when unknown or
+    /// just compacted). Auto-compaction triggers on the max of this and the
+    /// chars/4 estimate.
+    last_prompt_tokens: u32,
+    /// A /compact arrived mid-turn; apply at the next hop boundary.
+    compact_pending: bool,
 }
 
 impl Runner {
@@ -234,6 +250,20 @@ impl Runner {
             };
             let tools = mode.filter_tools(&self.tools);
             let system = self.render_system(mode.as_ref(), &tools);
+
+            // Auto-compaction: summarize older messages when the prompt
+            // nears the window (or a /compact arrived mid-turn). Best-effort
+            // — the fit() below remains the backstop when it fails. The
+            // summary call bypasses this loop, so it cannot recurse.
+            let compact_at = self.config.context.compact_at;
+            let threshold =
+                (self.config.profile.context_window as f32 * compact_at) as u32;
+            let pressure = self.transcript.estimate_tokens().max(self.last_prompt_tokens);
+            if self.compact_pending || (compact_at > 0.0 && pressure > threshold) {
+                self.compact_pending = false;
+                self.compact(&cancel, false).await;
+            }
+
             self.config.context.fit(&mut self.transcript, &self.config.profile);
             let request = CompletionRequest {
                 system,
@@ -282,6 +312,7 @@ impl Runner {
                     Some(Ok(StreamDelta::ToolCallDelta(d))) => assembler.feed(d),
                     Some(Ok(StreamDelta::Usage(usage))) => {
                         usage_seen = true;
+                        self.last_prompt_tokens = usage.prompt_tokens;
                         self.sink.emit(AgentEvent::Usage { turn, usage, estimated: false });
                     }
                     Some(Ok(StreamDelta::Done { finish_reason: fr })) => {
@@ -438,7 +469,9 @@ impl Runner {
         // Loop guard: an identical (name, args) pair already EXECUTED twice
         // this turn is skipped with a corrective nudge.
         let key = (call.name.clone(), call.arguments.to_string());
-        if executed.get(&key).copied().unwrap_or(0) >= LOOP_GUARD_LIMIT {
+        // .max(1): a 0 in config must not block every call.
+        if executed.get(&key).copied().unwrap_or(0) >= self.config.profile.loop_guard_limit.max(1)
+        {
             let reason = format!(
                 "You already ran {} with these arguments; do something different.",
                 call.name
@@ -662,9 +695,71 @@ impl Runner {
             match self.rx.try_recv() {
                 Ok(RunnerMsg::User(text)) => self.queued.push_back(text),
                 Ok(RunnerMsg::SetMode(name)) => self.apply_set_mode(name),
+                Ok(RunnerMsg::NewSession) => self.sink.emit(AgentEvent::Notice {
+                    text: "a turn is running; cancel it first (Esc), then /new".to_string(),
+                }),
+                Ok(RunnerMsg::Compact) => self.compact_pending = true,
                 Ok(RunnerMsg::Shutdown) => return true,
                 Err(TryRecvError::Empty) => return false,
                 Err(TryRecvError::Disconnected) => return true,
+            }
+        }
+    }
+
+    /// Reset the model-facing transcript (idle only — the caller guarantees
+    /// no turn is running). TurnIds stay monotonic across the reset.
+    fn apply_new_session(&mut self) {
+        self.transcript = Transcript::new();
+        self.last_prompt_tokens = 0;
+        self.compact_pending = false;
+        self.sink.emit(AgentEvent::SessionCleared);
+    }
+
+    /// Replace older transcript messages with a model-written summary.
+    /// `manual` controls whether a no-op emits a Notice (auto-compaction
+    /// skips silently). Failures never brick the session: the transcript is
+    /// left untouched and `ContextPolicy::fit` stays the backstop.
+    async fn compact(&mut self, cancel: &CancellationToken, manual: bool) -> bool {
+        let protect = self.config.context.protect_last_messages;
+        let Some(cut) = compact::cut_index(self.transcript.messages(), protect) else {
+            if manual {
+                self.sink
+                    .emit(AgentEvent::Notice { text: "nothing to compact yet".to_string() });
+            }
+            return false;
+        };
+        let tokens_before = self.transcript.estimate_tokens();
+        let head = self.transcript.messages()[..cut].to_vec();
+        let summary = compact::summarize(
+            &self.provider,
+            &self.config.profile,
+            &self.config.context,
+            &head,
+            cancel,
+        )
+        .await;
+        match summary {
+            Ok(summary) => {
+                let tail = self.transcript.messages()[cut..].to_vec();
+                let messages = self.transcript.messages_mut();
+                messages.clear();
+                messages.push(Message::User {
+                    content: format!("{}\n{summary}", compact::SUMMARY_HEADER),
+                });
+                messages.extend(tail);
+                self.last_prompt_tokens = 0;
+                let tokens_after = self.transcript.estimate_tokens();
+                self.sink.emit(AgentEvent::Compacted { tokens_before, tokens_after });
+                true
+            }
+            Err(e) => {
+                self.sink.emit(AgentEvent::Notice {
+                    text: format!(
+                        "compaction failed: {e}; keeping the full transcript \
+                         (old tool outputs will be elided instead)"
+                    ),
+                });
+                false
             }
         }
     }

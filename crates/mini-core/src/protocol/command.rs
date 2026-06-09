@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ids::ApprovalId;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum AgentCommand {
@@ -22,6 +22,12 @@ pub enum AgentCommand {
     Cancel,
     /// Switch mode by name. Mid-turn requests apply at the next safe point.
     SetMode { mode: String },
+    /// Clear the model-facing transcript and start fresh. Only valid when no
+    /// turn is active (otherwise a corrective `Notice` is emitted).
+    NewSession,
+    /// Summarize older transcript messages to reclaim context. Mid-turn it
+    /// applies at the next hop boundary.
+    Compact,
     /// Graceful shutdown of the session tasks.
     Shutdown,
 }

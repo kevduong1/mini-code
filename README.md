@@ -22,7 +22,7 @@ Big-model harnesses assume the model can cope with huge prompts, deep tool schem
 - **Lenient tool-call extraction.** Native `tool_calls` is just the *first* parser in a per-model chain. `<tool_call>` tags (Qwen/Hermes), fenced JSON blocks (Qwen2.5-Coder), bare JSON objects, single quotes, trailing commas, truncated braces — all repaired and validated against the registered tool list before execution.
 - **Quirk-hardened streaming.** Handles servers that send every tool call at `index: 0` (Ollama), arguments as objects instead of strings (llama.cpp), `finish_reason: "tool"`, missing `[DONE]`, usage chunks with empty choices, `reasoning_content`/`reasoning`/inline `<think>` leakage — reasoning is shown dimmed and *never* echoed back into context.
 - **Corrective failures.** Bad args, unknown tools, failed edits, denials — every failure becomes tool-result text the model can react to, not a dead turn.
-- **Tiny-window context policy.** Oldest tool outputs elide first; truncation is tail-biased for bash (errors live at the end) and head-biased for reads.
+- **Tiny-window context policy.** Auto-compaction summarizes older messages through the same model when the prompt nears the window (subagents inherit it); oldest tool outputs elide as the fallback; truncation is tail-biased for bash (errors live at the end) and head-biased for reads. `/compact` triggers it manually, `/new` starts a fresh session.
 - **[fff-search](https://github.com/dmtrKovalenko/fff)-backed search.** A resident in-memory index (frecency fuzzy file finding + 3-mode grep) instead of forking ripgrep per call; falls back to walkdir if unavailable.
 
 ## Install / run
@@ -57,11 +57,19 @@ api_key_env = "OPENROUTER_API_KEY"
 [permissions]
 policy = "ask"            # auto | ask | allowlist
 # allow = ["bash(git status*)", "read_file", "edit_file(src/**)"]
+
+[context]
+# compact_at = 0.7           # auto-compact at this fraction of context_window (<= 0 disables)
+# summary_max_tokens = 512   # cap on the summarization reply
+# reserve_tokens = 2048      # head-room for system prompt + reply
+# protect_last_messages = 6  # never compacted or elided
 ```
 
 ### Keys (TUI)
 
 `Enter` send · `Alt+Enter` newline · `Esc` cancel turn · `Shift+Tab` cycle mode · approval modal `y`/`a`(session)/`n`/`m`(deny with message) · `t` expand thinking · `PgUp/PgDn` scroll · `Ctrl+C` twice quits
+
+Slash commands: `/new` (clear session) · `/compact` (summarize older context) · `/help` · `/quit`
 
 ## Tools
 

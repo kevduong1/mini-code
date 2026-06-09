@@ -2,28 +2,61 @@
 //! (anti-indirection ledger): elide the oldest large tool outputs until the
 //! estimated conversation fits `context_window - reserve`.
 
+use serde::{Deserialize, Serialize};
+
 use crate::agent::transcript::Transcript;
 use crate::config::ModelProfile;
 use crate::types::Message;
 
-#[derive(Debug, Clone)]
+/// Serde-enabled (a `[context]` section in config.toml) with per-field
+/// defaults so partial sections work.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextPolicy {
     /// Tokens to keep free for the system prompt + the model's reply.
+    #[serde(default = "d_reserve_tokens")]
     pub reserve_tokens: u32,
     /// Never elide anything in the last N messages.
+    #[serde(default = "d_protect_last_messages")]
     pub protect_last_messages: usize,
     /// Don't bother eliding tool outputs smaller than this (chars).
+    #[serde(default = "d_min_elide_chars")]
     pub min_elide_chars: usize,
+    /// Auto-compact (summarize older messages) when the estimated prompt
+    /// exceeds this fraction of the context window. <= 0.0 disables
+    /// auto-compaction; manual /compact still works.
+    #[serde(default = "d_compact_at")]
+    pub compact_at: f32,
+    /// `max_tokens` cap for the summarization call.
+    #[serde(default = "d_summary_max_tokens")]
+    pub summary_max_tokens: u32,
 }
 
 impl Default for ContextPolicy {
     fn default() -> Self {
         Self {
-            reserve_tokens: 2048,
-            protect_last_messages: 6,
-            min_elide_chars: 200,
+            reserve_tokens: d_reserve_tokens(),
+            protect_last_messages: d_protect_last_messages(),
+            min_elide_chars: d_min_elide_chars(),
+            compact_at: d_compact_at(),
+            summary_max_tokens: d_summary_max_tokens(),
         }
     }
+}
+
+fn d_reserve_tokens() -> u32 {
+    2048
+}
+fn d_protect_last_messages() -> usize {
+    6
+}
+fn d_min_elide_chars() -> usize {
+    200
+}
+fn d_compact_at() -> f32 {
+    0.7
+}
+fn d_summary_max_tokens() -> u32 {
+    512
 }
 
 pub const ELIDED_MARKER: &str = "[old output elided to save context]";

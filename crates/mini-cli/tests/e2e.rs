@@ -268,3 +268,111 @@ async fn text_tool_call_extraction_through_real_stack() {
     );
     session.handle.shutdown().await.unwrap();
 }
+
+/// Auto-compaction over the wire: turn 1 blows the (tiny) context budget,
+/// so turn 2 first runs a summary request and then threads the summary
+/// head into its own hop.
+#[tokio::test]
+async fn auto_compact_through_real_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = "z".repeat(2000);
+
+    let (base_url, bodies) = sse_server(vec![
+        sse(&[text_chunk(&big), finish_chunk("stop")]), // turn 1 reply
+        sse(&[text_chunk("- compacted summary -"), finish_chunk("stop")]), // summary
+        sse(&[text_chunk("post-compact answer"), finish_chunk("stop")]), // turn 2 reply
+    ])
+    .await;
+
+    let mut config = Config::default();
+    config.context.compact_at = 0.5;
+    config.context.protect_last_messages = 1;
+    config.context.reserve_tokens = 100;
+    let mut profile = profile(&base_url);
+    profile.context_window = 600; // threshold: 300 tokens
+
+    let session = wiring::build_session(&config, profile, opts(dir.path())).unwrap();
+    let mut events = session.handle.subscribe();
+
+    session
+        .handle
+        .run_to_completion("turn one".into(), CancellationToken::new())
+        .await
+        .unwrap();
+    let outcome = session
+        .handle
+        .run_to_completion("turn two".into(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.reason, TurnEndReason::Completed);
+    assert_eq!(outcome.final_text, "post-compact answer");
+
+    {
+        let captured = bodies.lock().unwrap();
+        assert_eq!(captured.len(), 3, "turn1, summary, turn2");
+        assert!(
+            captured[1].contains("Summarize this coding session"),
+            "summary request missing its prompt: {}",
+            captured[1]
+        );
+        assert!(
+            captured[2].contains("[Conversation summary]"),
+            "compacted head missing from turn 2: {}",
+            captured[2]
+        );
+        assert!(
+            !captured[2].contains(&big),
+            "the original oversized reply must be gone from turn 2"
+        );
+    }
+
+    let mut saw_compacted = false;
+    while let Ok(SessionEvent { event, .. }) = events.try_recv() {
+        if matches!(event, AgentEvent::Compacted { .. }) {
+            saw_compacted = true;
+        }
+    }
+    assert!(saw_compacted, "no Compacted event observed");
+
+    session.handle.shutdown().await.unwrap();
+}
+
+/// /new over the wire: after NewSession the next request carries only the
+/// system prompt and the fresh user message.
+#[tokio::test]
+async fn new_session_through_real_stack() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let (base_url, bodies) = sse_server(vec![
+        sse(&[text_chunk("first answer"), finish_chunk("stop")]),
+        sse(&[text_chunk("fresh answer"), finish_chunk("stop")]),
+    ])
+    .await;
+
+    let session =
+        wiring::build_session(&Config::default(), profile(&base_url), opts(dir.path())).unwrap();
+    session
+        .handle
+        .run_to_completion("remember me".into(), CancellationToken::new())
+        .await
+        .unwrap();
+    session.handle.commands.send(mini_core::AgentCommand::NewSession).await.unwrap();
+    let outcome = session
+        .handle
+        .run_to_completion("fresh start".into(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.final_text, "fresh answer");
+
+    {
+        let captured = bodies.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        let body: serde_json::Value = serde_json::from_str(&captured[1]).unwrap();
+        let msgs = body["messages"].as_array().unwrap();
+        // system + the new user message only — no trace of the first turn.
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        assert!(!captured[1].contains("remember me"), "{}", captured[1]);
+    }
+
+    session.handle.shutdown().await.unwrap();
+}

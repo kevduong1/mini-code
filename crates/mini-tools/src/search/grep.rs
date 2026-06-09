@@ -53,7 +53,7 @@ impl Tool for GrepTool {
                     },
                     "mode": {
                         "type": "string",
-                        "description": "plain, regex, or fuzzy; default auto"
+                        "description": "plain | regex | fuzzy; omit for auto"
                     },
                     "limit": {
                         "type": "integer",

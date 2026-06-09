@@ -21,9 +21,15 @@ deferred deliberately. Recorded here so nothing is silently dropped.
 
 - **`ContextPolicy.fit` only elides `Tool` messages.** A conversation made
   over-budget purely by long assistant/user turns (no large tool outputs to
-  drop) is still sent as-is. The pessimistic default `context_window` keeps this
-  rare; a smarter policy (summarise/drop oldest user-assistant pairs) is future
-  work. The policy is a plain struct, easy to extend.
+  drop) is still sent as-is by `fit` itself. Auto-compaction (default: at 70%
+  of `context_window`, older messages are replaced by a model-written summary)
+  now handles that case first; `fit` elision remains the backstop when
+  summarization fails or is disabled (`compact_at = 0`).
+
+- **Compaction trusts the model's own summary.** The `/compact` + auto-compact
+  summary is written by the same small model; a bad summary loses detail the
+  protected tail doesn't cover. `protect_last_messages` bounds the blast
+  radius, and the render transcript keeps the full history for the human.
 
 ## Provider / embedding
 
@@ -32,13 +38,6 @@ deferred deliberately. Recorded here so nothing is silently dropped.
   `Message::System` in the transcript, the request carries two system messages.
   The bundled loop never does this (system lives in `req.system`), so it only
   affects custom embedders — keep system content out of the message list.
-
-## Tools
-
-- **`edit_file` and CRLF files.** Exact-match `old` text won't match a file with
-  `\r\n` line endings if the model supplies `\n`. The whitespace-insensitive
-  recovery hint helps locate the region but the copied text still won't match.
-  Normalising line endings on read/replace is future work.
 
 ## TUI
 
@@ -60,4 +59,6 @@ deferred deliberately. Recorded here so nothing is silently dropped.
 
 The refresh hook firing on `cargo build`/`test`/`check`, and the teardown order
 (search index shut down before the agent) were both raised here and have been
-fixed.
+fixed. `edit_file` mismatches on CRLF files are also fixed: a unique
+CRLF/LF-normalized match is applied, preserving the file's dominant line
+ending.

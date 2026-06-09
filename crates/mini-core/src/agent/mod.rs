@@ -4,6 +4,7 @@
 //! the router + plumbing. Everything here is wiring.
 
 pub mod assemble;
+pub(crate) mod compact;
 pub mod context;
 pub mod handle;
 pub(crate) mod run;

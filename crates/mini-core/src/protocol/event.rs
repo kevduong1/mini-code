@@ -139,6 +139,14 @@ pub enum AgentEvent {
         turn: TurnId,
         reason: TurnEndReason,
     },
+    /// The model-facing transcript and usage counters were reset (/new).
+    SessionCleared,
+    /// Older messages were replaced by a summary (manual /compact or the
+    /// auto-compaction threshold). Token counts are chars/4 estimates.
+    Compacted {
+        tokens_before: u32,
+        tokens_after: u32,
+    },
     Error {
         message: String,
         recoverable: bool,

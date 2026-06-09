@@ -111,6 +111,61 @@ fn user_command_deserializes_from_frontend_json() {
 }
 
 #[test]
+fn session_cleared_and_compacted_shapes() {
+    assert_eq!(shape(AgentEvent::SessionCleared), json!({"seq": 7, "type": "session_cleared"}));
+    assert_eq!(
+        shape(AgentEvent::Compacted { tokens_before: 9000, tokens_after: 1200 }),
+        json!({"seq": 7, "type": "compacted", "tokens_before": 9000, "tokens_after": 1200})
+    );
+    let cmd: AgentCommand = serde_json::from_str(r#"{"type": "new_session"}"#).unwrap();
+    assert!(matches!(cmd, AgentCommand::NewSession));
+    let cmd: AgentCommand = serde_json::from_str(r#"{"type": "compact"}"#).unwrap();
+    assert!(matches!(cmd, AgentCommand::Compact));
+}
+
+#[test]
+fn session_cleared_resets_snapshot_state() {
+    let mut snap = SessionSnapshot::default();
+    let events = [
+        AgentEvent::SessionReady { model: "m".into(), mode: "build".into(), cwd: "/w".into() },
+        AgentEvent::TurnStarted { turn: TurnId(1) },
+        AgentEvent::UserMessage { turn: TurnId(1), text: "hello".into() },
+        AgentEvent::AssistantMessage { turn: TurnId(1), text: "hi".into() },
+        AgentEvent::Usage {
+            turn: TurnId(1),
+            usage: TokenUsage { prompt_tokens: 50, completion_tokens: 5 },
+            estimated: false,
+        },
+        AgentEvent::TurnFinished { turn: TurnId(1), reason: TurnEndReason::Completed },
+        AgentEvent::SessionCleared,
+    ];
+    for (i, ev) in events.iter().enumerate() {
+        snap.apply(i as u64 + 1, ev);
+    }
+    // Exactly one Notice cell remains; usage and pending are reset.
+    assert_eq!(snap.transcript.len(), 1);
+    assert!(matches!(&snap.transcript[0], TranscriptCell::Notice { text } if text == "session cleared"));
+    assert_eq!(snap.usage_total, TokenUsage::default());
+    assert!(snap.pending.is_none());
+    assert!(!snap.turn_active);
+    // Model/mode/cwd survive: the session identity is unchanged.
+    assert_eq!(snap.model, "m");
+}
+
+#[test]
+fn compacted_appends_notice_keeping_history() {
+    let mut snap = SessionSnapshot::default();
+    snap.apply(1, &AgentEvent::UserMessage { turn: TurnId(1), text: "hello".into() });
+    snap.apply(2, &AgentEvent::Compacted { tokens_before: 9000, tokens_after: 1200 });
+    assert_eq!(snap.transcript.len(), 2);
+    assert!(matches!(&snap.transcript[0], TranscriptCell::User { .. }));
+    assert!(matches!(
+        &snap.transcript[1],
+        TranscriptCell::Notice { text } if text == "context compacted: ~9000 -> ~1200 tokens"
+    ));
+}
+
+#[test]
 fn snapshot_reducer_reproduces_stream() {
     // The reducer invariant: fold(events) == state, including mid-stream cells.
     let mut snap = SessionSnapshot::default();

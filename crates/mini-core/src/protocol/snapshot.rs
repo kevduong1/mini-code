@@ -285,6 +285,22 @@ impl SessionSnapshot {
             AgentEvent::Notice { text } => {
                 self.transcript.push(TranscriptCell::Notice { text: text.clone() });
             }
+            AgentEvent::SessionCleared => {
+                self.transcript.clear();
+                self.usage_total = TokenUsage::default();
+                self.pending = None;
+                self.turn_active = false;
+                self.transcript.push(TranscriptCell::Notice {
+                    text: "session cleared".to_string(),
+                });
+            }
+            AgentEvent::Compacted { tokens_before, tokens_after } => {
+                self.transcript.push(TranscriptCell::Notice {
+                    text: format!(
+                        "context compacted: ~{tokens_before} -> ~{tokens_after} tokens"
+                    ),
+                });
+            }
             // `#[non_exhaustive]` future variants.
             _ => {}
         }

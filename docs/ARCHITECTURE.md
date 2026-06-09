@@ -75,7 +75,9 @@ mini-core/src/
     run.rs               # turn loop (~300 lines, the heart)
     assemble.rs          # ToolCallAssembler (research-B1 rules)
     transcript.rs        # Transcript (Vec<Message> + estimates + snapshot())
-    context.rs           # ContextPolicy (plain struct — elide oldest tool outputs; NOT a trait)
+    context.rs           # ContextPolicy (plain struct — auto-compact threshold + elide oldest tool outputs; NOT a trait)
+    compact.rs           # compaction: cut_index + one-shot summary via Provider::complete (no hop-loop recursion)
+  slash.rs               # shared slash-command parsing (/new /compact /help /quit) for frontends
 
 mini-provider-openai/src/
   lib.rs  client.rs      # POST {base_url}/chat/completions, retry/backoff (3x, pre-token only)

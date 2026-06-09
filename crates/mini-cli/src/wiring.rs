@@ -16,7 +16,7 @@ use mini_core::prompt::PromptTemplate;
 use mini_core::subagent::{AgentSpawner, SubagentStrategy};
 use mini_core::subagents::{OneShotSubagent, SupervisedSubagent};
 use mini_core::tool::OutputLimits;
-use mini_core::{AgentHandle, ContextPolicy};
+use mini_core::AgentHandle;
 use mini_provider_openai::OpenAiProvider;
 use mini_tools::{SearchIndex, builtin_tools};
 
@@ -92,7 +92,7 @@ pub fn build_session(
     agent_config.limits = limits;
     agent_config.initial_mode = opts.initial_mode.clone();
     agent_config.max_subagent_depth = cfg.tools.max_subagent_depth;
-    agent_config.context = ContextPolicy::default();
+    agent_config.context = cfg.context.clone();
 
     // --- subagents: base tools (no spawn_agent) feed the spawner ------------
     let base_tools = builtin_tools(search.clone(), None);

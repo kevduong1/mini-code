@@ -872,3 +872,324 @@ async fn gate_rewrite_preserves_call_id() {
         snap.transcript
     );
 }
+
+// ---------------------------------------------------------------------------
+// /new and compaction
+// ---------------------------------------------------------------------------
+
+/// Wait (with timeout) for the first event matching `pred`.
+async fn next_matching(
+    rx: &mut tokio::sync::broadcast::Receiver<mini_core::SessionEvent>,
+    mut pred: impl FnMut(&AgentEvent) -> bool,
+) -> AgentEvent {
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("event did not arrive in time")
+            .expect("event channel closed");
+        if pred(&ev.event) {
+            return ev.event;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_session_clears_transcript_between_turns() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("first reply");
+    provider.push_text("second reply");
+
+    let handle = build_agent(provider.clone(), ToolRegistry::new());
+    drive_turn(&handle, "first message").await;
+
+    let mut rx = handle.subscribe();
+    handle.commands.send(AgentCommand::NewSession).await.unwrap();
+    next_matching(&mut rx, |e| matches!(e, AgentEvent::SessionCleared)).await;
+
+    let snap = handle.snapshot().await;
+    assert_eq!(snap.transcript.len(), 1, "{:?}", snap.transcript);
+    assert!(matches!(
+        &snap.transcript[0],
+        TranscriptCell::Notice { text } if text == "session cleared"
+    ));
+    assert_eq!(snap.usage_total.total(), 0, "usage counters reset");
+
+    // The next turn's request must contain ONLY the new user message.
+    drive_turn(&handle, "second message").await;
+    let requests = provider.requests();
+    let msgs = &requests[1].messages;
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(matches!(&msgs[0], Message::User { content } if content == "second message"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_session_mid_turn_is_refused_with_notice() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_script(echo_call_script("x"));
+    provider.push_text("after tool");
+
+    let log: CallLog = Arc::default();
+    let handle = build_agent_with(provider, registry_with(&[echo_tool(log)]), |b| {
+        *b = std::mem::take(b).permissions(Arc::new(AskAlways));
+    });
+
+    let mut rx = handle.subscribe();
+    handle
+        .commands
+        .send(AgentCommand::UserMessage { text: "go".into() })
+        .await
+        .unwrap();
+    let ev = next_matching(&mut rx, |e| matches!(e, AgentEvent::ApprovalRequested { .. })).await;
+    let AgentEvent::ApprovalRequested { id, .. } = ev else { unreachable!() };
+
+    // Parked mid-turn: /new must be refused, never destructive. It queues
+    // until the approval resolves and the hop boundary drains commands.
+    handle.commands.send(AgentCommand::NewSession).await.unwrap();
+    handle
+        .commands
+        .send(AgentCommand::Approve { id, decision: ApprovalDecision::Approve })
+        .await
+        .unwrap();
+
+    let events = collect_until_turn_finished(&mut rx).await;
+    assert!(
+        events.iter().any(|e| matches!(
+            e, AgentEvent::Notice { text } if text.contains("a turn is running")
+        )),
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::SessionCleared)));
+    let snap = handle.snapshot().await;
+    assert!(snap.transcript.len() > 1, "transcript must survive a refused /new");
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_compact_replaces_head_with_summary() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("reply one");
+    provider.push_text("reply two");
+    provider.push_text("- did stuff"); // the summary call
+
+    let handle = build_agent_with(provider.clone(), ToolRegistry::new(), |b| {
+        *b = std::mem::take(b).config_patch(|c| c.context.protect_last_messages = 1);
+    });
+    drive_turn(&handle, "turn one").await;
+    drive_turn(&handle, "turn two").await;
+
+    let mut rx = handle.subscribe();
+    handle.commands.send(AgentCommand::Compact).await.unwrap();
+    let ev = next_matching(&mut rx, |e| matches!(e, AgentEvent::Compacted { .. })).await;
+    let AgentEvent::Compacted { tokens_before, tokens_after } = ev else { unreachable!() };
+    assert!(tokens_before > 0 && tokens_after > 0);
+
+    // The summary request: summary prompt, no tools, capped max_tokens.
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    let sreq = &requests[2];
+    assert!(sreq.system.contains("Summarize this coding session"), "{}", sreq.system);
+    assert!(sreq.tools.is_empty(), "summary call must not advertise tools");
+    assert_eq!(sreq.profile.max_tokens, Some(512));
+    assert!(matches!(
+        sreq.messages.last(),
+        Some(Message::User { content }) if content == "Summarize the conversation above."
+    ));
+
+    // The next turn threads the summary head + protected tail verbatim.
+    provider.push_text("post-compact reply");
+    drive_turn(&handle, "turn three").await;
+    let requests = provider.requests();
+    let msgs = &requests[3].messages;
+    assert!(
+        matches!(&msgs[0], Message::User { content }
+            if content.starts_with("[Conversation summary]\n- did stuff")),
+        "{msgs:?}"
+    );
+    assert!(
+        matches!(&msgs[1], Message::Assistant { content, .. } if content == "reply two"),
+        "{msgs:?}"
+    );
+    assert!(matches!(&msgs[2], Message::User { content } if content == "turn three"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_with_no_history_is_a_notice() {
+    let provider = Arc::new(StubProvider::new());
+    let handle = build_agent(provider.clone(), ToolRegistry::new());
+
+    let mut rx = handle.subscribe();
+    handle.commands.send(AgentCommand::Compact).await.unwrap();
+    let ev = next_matching(&mut rx, |e| matches!(e, AgentEvent::Notice { .. })).await;
+    let AgentEvent::Notice { text } = ev else { unreachable!() };
+    assert_eq!(text, "nothing to compact yet");
+    assert!(provider.requests().is_empty(), "no summary call for an empty session");
+}
+
+#[tokio::test(start_paused = true)]
+async fn compaction_failure_keeps_the_transcript() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("reply one");
+    provider.push_text("reply two");
+    // The summary call fails (non-retryable).
+    provider.push_script(vec![Err(ProviderError::Http { status: 400, body: "bad".into() })]);
+
+    let handle = build_agent_with(provider.clone(), ToolRegistry::new(), |b| {
+        *b = std::mem::take(b).config_patch(|c| c.context.protect_last_messages = 1);
+    });
+    drive_turn(&handle, "turn one").await;
+    drive_turn(&handle, "turn two").await;
+
+    let mut rx = handle.subscribe();
+    handle.commands.send(AgentCommand::Compact).await.unwrap();
+    let ev = next_matching(&mut rx, |e| matches!(e, AgentEvent::Notice { .. })).await;
+    let AgentEvent::Notice { text } = ev else { unreachable!() };
+    assert!(text.contains("compaction failed"), "{text}");
+
+    // The next turn sends the ORIGINAL transcript, untouched.
+    drive_turn(&handle, "turn three").await;
+    let requests = provider.requests();
+    let msgs = &requests.last().unwrap().messages;
+    assert_eq!(msgs.len(), 5, "{msgs:?}");
+    assert!(matches!(&msgs[0], Message::User { content } if content == "turn one"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_during_idle_compaction_leaves_transcript_untouched() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("reply one");
+    provider.push_text("reply two");
+    provider.push_hanging(vec![]); // the summary call hangs until cancelled
+
+    let handle = build_agent_with(provider.clone(), ToolRegistry::new(), |b| {
+        *b = std::mem::take(b).config_patch(|c| c.context.protect_last_messages = 1);
+    });
+    drive_turn(&handle, "turn one").await;
+    drive_turn(&handle, "turn two").await;
+
+    let mut rx = handle.subscribe();
+    handle.commands.send(AgentCommand::Compact).await.unwrap();
+    // Wait for the summary request to open, then Cancel (Esc in the TUI).
+    for _ in 0..1000 {
+        if provider.requests().len() >= 3 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(provider.requests().len(), 3, "summary call never opened");
+    handle.commands.send(AgentCommand::Cancel).await.unwrap();
+
+    let ev = next_matching(&mut rx, |e| matches!(e, AgentEvent::Notice { .. })).await;
+    let AgentEvent::Notice { text } = ev else { unreachable!() };
+    assert!(text.contains("compaction failed"), "{text}");
+
+    drive_turn(&handle, "turn three").await;
+    let requests = provider.requests();
+    let msgs = &requests.last().unwrap().messages;
+    assert!(matches!(&msgs[0], Message::User { content } if content == "turn one"), "{msgs:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_compact_triggers_when_pressure_exceeds_threshold() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text(&"x".repeat(1500)); // turn 1 reply: ~375 tokens
+    provider.push_text("- summary -"); // the auto summary (turn 2, hop 0)
+    provider.push_text("small reply"); // turn 2 reply
+
+    let handle = build_agent_with(provider.clone(), ToolRegistry::new(), |b| {
+        *b = std::mem::take(b).config_patch(|c| {
+            c.profile.context_window = 600;
+            c.context.compact_at = 0.5; // threshold: 300 tokens
+            c.context.protect_last_messages = 1;
+            c.context.reserve_tokens = 100;
+        });
+    });
+    drive_turn(&handle, "turn one").await;
+    let events = drive_turn(&handle, "turn two").await;
+    assert!(
+        events.iter().any(|e| matches!(e, AgentEvent::Compacted { .. })),
+        "no Compacted event: {events:?}"
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3, "turn1 hop, summary, turn2 hop");
+    let summary_count = requests
+        .iter()
+        .filter(|r| r.system.contains("Summarize this coding session"))
+        .count();
+    assert_eq!(summary_count, 1, "exactly one summary request (no recursion)");
+    let msgs = &requests[2].messages;
+    assert!(
+        matches!(&msgs[0], Message::User { content }
+            if content.starts_with("[Conversation summary]")),
+        "{msgs:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_compact_fires_mid_turn_between_hops() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("hi"); // turn 1
+    provider.push_script(echo_call_script("x")); // turn 2 hop 1: tool call
+    provider.push_text("- summary -"); // auto summary before hop 2
+    provider.push_text("final"); // turn 2 hop 2
+
+    // The tool's big output is what blows the threshold mid-turn.
+    let big_tool = FnTool::new(
+        "echo",
+        "Echo the input text.",
+        ToolEffect::ReadOnly,
+        serde_json::json!({"type":"object","properties":{"text":{"type":"string"}}}),
+        |_| Ok(ToolOutput::ok("y".repeat(2000))),
+    );
+    let handle = build_agent_with(provider.clone(), registry_with(&[big_tool]), |b| {
+        *b = std::mem::take(b).config_patch(|c| {
+            c.profile.context_window = 600;
+            c.context.compact_at = 0.5;
+            c.context.protect_last_messages = 2;
+            c.context.reserve_tokens = 100;
+            c.context.min_elide_chars = 10_000; // isolate compaction from elision
+        });
+    });
+    drive_turn(&handle, "turn one").await;
+    let events = drive_turn(&handle, "use the tool").await;
+    assert!(
+        events.iter().any(|e| matches!(e, AgentEvent::Compacted { .. })),
+        "no mid-turn Compacted event: {events:?}"
+    );
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4, "turn1, turn2-hop1, summary, turn2-hop2");
+    assert!(requests[2].system.contains("Summarize this coding session"));
+    let msgs = &requests[3].messages;
+    assert!(
+        matches!(&msgs[0], Message::User { content }
+            if content.starts_with("[Conversation summary]")),
+        "{msgs:?}"
+    );
+    // The protected tail (assistant tool call + its result) survived.
+    assert!(matches!(&msgs[1], Message::Assistant { tool_calls, .. } if !tool_calls.is_empty()));
+    assert!(matches!(&msgs[2], Message::Tool { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn loop_guard_limit_is_configurable() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_script(echo_call_script("same"));
+    provider.push_script(echo_call_script("same"));
+    provider.push_text("stopping");
+
+    let log: CallLog = Arc::default();
+    let handle =
+        build_agent_with(provider.clone(), registry_with(&[echo_tool(log.clone())]), |b| {
+            *b = std::mem::take(b).config_patch(|c| c.profile.loop_guard_limit = 1);
+        });
+    let events = drive_turn(&handle, "go").await;
+    assert_eq!(finish_reason(&events), TurnEndReason::Completed);
+    assert_eq!(log.lock().unwrap().len(), 1, "second identical call must be skipped");
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    let nudged = requests[2].messages.iter().any(|m| {
+        matches!(m, Message::Tool { content, .. } if content.contains("do something different"))
+    });
+    assert!(nudged, "{:?}", requests[2].messages);
+}
