@@ -31,7 +31,10 @@ Big-model harnesses assume the model can cope with huge prompts, deep tool schem
 cargo install --path crates/mini-cli   # or: cargo run -p mini-cli
 mini-code --model qwen2.5-coder:7b     # defaults to http://localhost:11434/v1 (ollama)
 mini-code -p "explain src/main.rs"     # headless one-shot (prints answer, exits)
+mini-code --resume                     # pick up the latest session for this project (--resume <id> for a specific one)
 ```
+
+Sessions autosave to `~/.mini-code/project/{folder}/sessions/{id}.json` after every turn; `/resume` inside the TUI opens a picker (or takes an id prefix).
 
 Anything with an OpenAI-compatible `/chat/completions` works: ollama, llama.cpp server, vLLM, LM Studio, OpenRouter…
 
@@ -69,7 +72,7 @@ policy = "ask"            # auto | ask | allowlist
 
 `Enter` send · `Alt+Enter` newline · `Esc` cancel turn · `Shift+Tab` cycle mode · approval modal `y`/`a`(session)/`n`/`m`(deny with message) · `t` expand thinking · `PgUp/PgDn` scroll · `Ctrl+C` twice quits
 
-Slash commands: `/new` (clear session) · `/compact` (summarize older context) · `/help` · `/quit`
+Slash commands: `/new` (clear session) · `/compact` (summarize older context) · `/resume [id]` (resume a saved session; bare opens a picker) · `/help` · `/quit`
 
 ## Tools
 

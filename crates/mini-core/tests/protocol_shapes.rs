@@ -124,6 +124,54 @@ fn session_cleared_and_compacted_shapes() {
 }
 
 #[test]
+fn resume_session_command_and_session_resumed_shapes() {
+    let cmd: AgentCommand =
+        serde_json::from_str(r#"{"type": "resume_session", "id": "20260609-120000-abcd"}"#)
+            .unwrap();
+    assert!(matches!(cmd, AgentCommand::ResumeSession { id } if id == "20260609-120000-abcd"));
+    assert_eq!(
+        shape(AgentEvent::SessionResumed {
+            id: "20260609-120000-abcd".into(),
+            transcript: vec![TranscriptCell::User { text: "hello".into() }],
+            usage_total: TokenUsage { prompt_tokens: 100, completion_tokens: 20 },
+        }),
+        json!({"seq": 7, "type": "session_resumed", "id": "20260609-120000-abcd",
+               "transcript": [{"kind": "user", "text": "hello"}],
+               "usage_total": {"prompt_tokens": 100, "completion_tokens": 20}})
+    );
+}
+
+#[test]
+fn session_resumed_replaces_snapshot_transcript() {
+    let mut snap = SessionSnapshot::default();
+    snap.apply(1, &AgentEvent::UserMessage { turn: TurnId(1), text: "old".into() });
+    snap.apply(2, &AgentEvent::Usage {
+        turn: TurnId(1),
+        usage: TokenUsage { prompt_tokens: 5, completion_tokens: 1 },
+        estimated: false,
+    });
+    snap.apply(3, &AgentEvent::SessionResumed {
+        id: "20260609-120000-abcd".into(),
+        transcript: vec![
+            TranscriptCell::User { text: "restored".into() },
+            TranscriptCell::Assistant { text: "hi again".into(), done: true },
+        ],
+        usage_total: TokenUsage { prompt_tokens: 42, completion_tokens: 7 },
+    });
+    assert_eq!(snap.seq, 3); // live seq kept, not the saved one
+    // Restored cells + the resumed notice; the old transcript is gone.
+    assert_eq!(snap.transcript.len(), 3);
+    assert!(matches!(&snap.transcript[0], TranscriptCell::User { text } if text == "restored"));
+    assert!(matches!(
+        &snap.transcript[2],
+        TranscriptCell::Notice { text } if text == "session 20260609-120000-abcd resumed"
+    ));
+    assert_eq!(snap.usage_total, TokenUsage { prompt_tokens: 42, completion_tokens: 7 });
+    assert!(!snap.turn_active);
+    assert!(snap.pending.is_none());
+}
+
+#[test]
 fn session_cleared_resets_snapshot_state() {
     let mut snap = SessionSnapshot::default();
     let events = [

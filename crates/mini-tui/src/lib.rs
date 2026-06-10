@@ -38,6 +38,9 @@ use crate::app::AppState;
 pub struct TuiOptions {
     /// Mode names to cycle through with Shift+Tab (from the registry).
     pub modes: Vec<String>,
+    /// Session store directory for the /resume picker. None = persistence
+    /// off (bare /resume flashes a hint instead).
+    pub sessions_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]

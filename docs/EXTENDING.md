@@ -148,6 +148,8 @@ loop {
 
 State reconstruction is the same fold the core and TUI use: `SessionSnapshot::apply(seq, &event)`. The JSON shapes are frozen by `crates/mini-core/tests/protocol_shapes.rs` — additive changes only.
 
+Session persistence comes for free: set `AgentConfig::sessions_dir` and the runner autosaves every turn into `mini_core::session_store` files (subagents never persist). To resume, query the store yourself (`session_store::list` / `latest` / `resolve`) and send `AgentCommand::ResumeSession { id }`; the `SessionResumed` event carries the full render transcript, so the same fold restores your view. Bare `/resume` parses to `SlashOutcome::PickSession` — show a picker like the TUI's, or answer with a usage hint.
+
 ## Testing your extension
 
 `mini_core::testing` ships the doubles the in-tree tests use: `StubProvider` (scripted `StreamDelta`s, records requests), `FnTool` (closure tool), `PassthroughExtractor`, `tool_ctx()` (standalone `ToolCtx` + event receiver). A full headless harness run is three lines: build an `Agent` with a `StubProvider`, `spawn()`, `run_to_completion(...)`.

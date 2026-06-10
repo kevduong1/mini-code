@@ -123,6 +123,7 @@ pub(crate) enum RunnerMsg {
     SetMode(String),
     NewSession,
     Compact,
+    ResumeSession(String),
     Shutdown,
 }
 
@@ -199,6 +200,11 @@ pub(crate) async fn router_task(
             }
             AgentCommand::Compact => {
                 if runner_tx.send(RunnerMsg::Compact).is_err() {
+                    break;
+                }
+            }
+            AgentCommand::ResumeSession { id } => {
+                if runner_tx.send(RunnerMsg::ResumeSession(id)).is_err() {
                     break;
                 }
             }

@@ -147,6 +147,14 @@ pub enum AgentEvent {
         tokens_before: u32,
         tokens_after: u32,
     },
+    /// A saved session was restored (/resume). Carries the full render
+    /// state so folding stays self-contained: the snapshot reducer (and any
+    /// live frontend) replaces its transcript wholesale.
+    SessionResumed {
+        id: String,
+        transcript: Vec<super::snapshot::TranscriptCell>,
+        usage_total: TokenUsage,
+    },
     Error {
         message: String,
         recoverable: bool,

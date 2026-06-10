@@ -28,6 +28,7 @@ pub struct SlashSpec {
 pub const COMMANDS: &[SlashSpec] = &[
     SlashSpec { name: "new", usage: "/new", describe: "clear the session and start fresh" },
     SlashSpec { name: "compact", usage: "/compact", describe: "summarize older context" },
+    SlashSpec { name: "resume", usage: "/resume [id]", describe: "resume a saved session (no id: pick)" },
     SlashSpec { name: "help", usage: "/help", describe: "list commands" },
     SlashSpec { name: "quit", usage: "/quit", describe: "exit" },
 ];
@@ -41,6 +42,10 @@ pub enum SlashOutcome {
     Command(AgentCommand),
     /// Frontend-local output (/help, usage errors); nothing reaches the agent.
     Local(String),
+    /// Bare `/resume`: the frontend should let the user pick a saved session
+    /// (the TUI opens a picker over `session_store::list`); a frontend
+    /// without one may answer with a usage hint.
+    PickSession,
     /// The frontend should exit its session (/quit).
     Quit,
 }
@@ -59,6 +64,10 @@ pub fn parse(input: &str) -> SlashOutcome {
     match token {
         "new" => SlashOutcome::Command(AgentCommand::NewSession),
         "compact" => SlashOutcome::Command(AgentCommand::Compact),
+        "resume" => match rest.split_whitespace().nth(1) {
+            Some(id) => SlashOutcome::Command(AgentCommand::ResumeSession { id: id.to_string() }),
+            None => SlashOutcome::PickSession,
+        },
         "help" => SlashOutcome::Local(help_text()),
         "quit" => SlashOutcome::Quit,
         other => SlashOutcome::Local(format!("unknown command '/{other}' — try /help")),
@@ -109,6 +118,18 @@ mod tests {
     #[test]
     fn quit_is_frontend_local() {
         assert_eq!(parse("/quit"), SlashOutcome::Quit);
+    }
+
+    #[test]
+    fn resume_with_id_is_a_command_and_bare_resume_picks() {
+        assert_eq!(
+            parse("/resume 20260609-120000-abcd"),
+            SlashOutcome::Command(AgentCommand::ResumeSession {
+                id: "20260609-120000-abcd".to_string()
+            })
+        );
+        assert_eq!(parse("/resume"), SlashOutcome::PickSession);
+        assert_eq!(parse("  /resume  "), SlashOutcome::PickSession);
     }
 
     #[test]

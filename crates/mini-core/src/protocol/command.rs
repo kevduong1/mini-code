@@ -28,6 +28,9 @@ pub enum AgentCommand {
     /// Summarize older transcript messages to reclaim context. Mid-turn it
     /// applies at the next hop boundary.
     Compact,
+    /// Replace the session with a saved one (`id` may be a unique prefix).
+    /// Only valid when no turn is active (otherwise a corrective `Notice`).
+    ResumeSession { id: String },
     /// Graceful shutdown of the session tasks.
     Shutdown,
 }

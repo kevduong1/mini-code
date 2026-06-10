@@ -294,6 +294,18 @@ impl SessionSnapshot {
                     text: "session cleared".to_string(),
                 });
             }
+            AgentEvent::SessionResumed { id, transcript, usage_total } => {
+                // Wholesale replacement travels in the event, so the fold
+                // invariant holds for every live consumer; the live `seq`
+                // stamp is kept (the saved snapshot's seq is meaningless).
+                self.transcript = transcript.clone();
+                self.usage_total = *usage_total;
+                self.pending = None;
+                self.turn_active = false;
+                self.transcript.push(TranscriptCell::Notice {
+                    text: format!("session {id} resumed"),
+                });
+            }
             AgentEvent::Compacted { tokens_before, tokens_after } => {
                 self.transcript.push(TranscriptCell::Notice {
                     text: format!(

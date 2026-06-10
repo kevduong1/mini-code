@@ -16,12 +16,20 @@
 use std::time::{Duration, Instant};
 
 use mini_core::protocol::{AgentEvent, SessionEvent, SessionSnapshot};
+use mini_core::session_store::SessionMeta;
 
 use crate::TuiOptions;
 use crate::input::InputEditor;
 
 /// Second Ctrl+C within this window quits; the first only arms + hints.
 pub const QUIT_CONFIRM_WINDOW: Duration = Duration::from_millis(1500);
+
+/// State of the /resume session-picker overlay (UI-local).
+pub struct SessionPicker {
+    /// Newest first (the store's `list` order), capped by the opener.
+    pub sessions: Vec<SessionMeta>,
+    pub selected: usize,
+}
 
 pub struct AppState {
     /// The render model. Mutated ONLY via `SessionSnapshot::apply` and
@@ -69,6 +77,11 @@ pub struct AppState {
     /// to the agent). Cleared on the next submit or Esc.
     pub flash: Option<String>,
 
+    /// `Some` while the /resume picker overlay is open.
+    pub picker: Option<SessionPicker>,
+    /// Session store directory (from `TuiOptions`), for the picker.
+    pub sessions_dir: Option<std::path::PathBuf>,
+
     /// Spinner frame counter, advanced by the event-loop tick — never wall
     /// clock, so render tests are deterministic.
     pub tick: u64,
@@ -94,6 +107,8 @@ impl AppState {
             deny_input: None,
             question_input: String::new(),
             flash: None,
+            picker: None,
+            sessions_dir: opts.sessions_dir,
             tick: 0,
         }
     }
@@ -119,6 +134,12 @@ impl AppState {
         if let AgentEvent::SessionCleared = &ev.event {
             // The reducer empties the transcript; re-stick the viewport.
             self.scroll_up = 0;
+        }
+        if let AgentEvent::SessionResumed { .. } = &ev.event {
+            // The reducer replaces the transcript; re-stick the viewport and
+            // close the picker (the resume may have come from elsewhere).
+            self.scroll_up = 0;
+            self.picker = None;
         }
         self.snapshot.apply(ev.seq, &ev.event);
         self.after_state_change();
@@ -407,10 +428,28 @@ mod tests {
     }
 
     #[test]
+    fn session_resumed_closes_picker_and_resets_scroll() {
+        let mut app = app();
+        app.picker = Some(SessionPicker { sessions: Vec::new(), selected: 0 });
+        app.scroll_up = 10;
+        app.handle_event(sev(1, AgentEvent::SessionResumed {
+            id: "20260609-120000-abcd".into(),
+            transcript: vec![TranscriptCell::User { text: "restored".into() }],
+            usage_total: TokenUsage::default(),
+        }));
+        assert!(app.picker.is_none(), "a resume from anywhere closes the picker");
+        assert_eq!(app.scroll_up, 0);
+        assert!(matches!(
+            &app.snapshot.transcript[0],
+            TranscriptCell::User { text } if text == "restored"
+        ));
+    }
+
+    #[test]
     fn next_mode_cycles_and_wraps() {
         let mut app = AppState::new(
             SessionSnapshot::default(),
-            TuiOptions { modes: vec!["build".into(), "plan".into()] },
+            TuiOptions { modes: vec!["build".into(), "plan".into()], ..Default::default() },
         );
         app.snapshot.mode = "build".into();
         assert_eq!(app.next_mode().as_deref(), Some("plan"));

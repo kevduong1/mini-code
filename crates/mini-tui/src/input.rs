@@ -4,14 +4,15 @@
 //! 1. Ctrl+C — arm quit / confirm quit (always wins, even over modals)
 //! 2. PgUp/PgDn — transcript scrollback
 //! 3. Ctrl+T / Ctrl+O — expand thinking / tool output
-//! 4. a pending modal (approval keys y/a/n/m, question digits/free text)
-//! 5. Shift+Tab — cycle modes via `SetMode`
-//! 6. Esc — cancel the running turn; idle with no modal: clear the input
-//! 7. Enter — submit (Alt+Enter / Shift+Enter insert a newline); slash
-//!    commands (`/new`, `/compact`, `/help`, `/quit`) parse via
+//! 4. the /resume session picker (Up/Down/Enter/Esc, other keys swallowed)
+//! 5. a pending modal (approval keys y/a/n/m, question digits/free text)
+//! 6. Shift+Tab — cycle modes via `SetMode`
+//! 7. Esc — cancel the running turn; idle with no modal: clear the input
+//! 8. Enter — submit (Alt+Enter / Shift+Enter insert a newline); slash
+//!    commands (`/new`, `/compact`, `/resume`, `/help`, `/quit`) parse via
 //!    `mini_core::slash` instead of becoming user messages
-//! 8. Up/Down at the buffer edge — input history
-//! 9. everything else — the multiline editor (ratatui-textarea)
+//! 9. Up/Down at the buffer edge — input history
+//! 10. everything else — the multiline editor (ratatui-textarea)
 //!
 //! UI-only keys mutate `AppState` and return `None`; protocol actions return
 //! the `AgentCommand` for the event loop to send.
@@ -22,7 +23,10 @@ use mini_core::slash;
 use ratatui::style::Style;
 use ratatui_textarea::{CursorMove, TextArea};
 
-use crate::app::{AppState, QUIT_CONFIRM_WINDOW};
+use crate::app::{AppState, QUIT_CONFIRM_WINDOW, SessionPicker};
+
+/// Sessions shown in the /resume picker (newest first).
+const PICKER_MAX: usize = 20;
 
 /// Thin wrapper over `ratatui_textarea::TextArea` so the rest of the crate
 /// deals in plain strings and the editor dependency stays in one place.
@@ -133,6 +137,12 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> Option<AgentCommand> {
         }
     }
 
+    // The /resume picker owns the keyboard while open (it is purely local,
+    // so it outranks the pending modal — Esc just closes it).
+    if app.picker.is_some() {
+        return picker_key(app, key);
+    }
+
     // A pending interaction owns the keyboard until resolved.
     if let Some(pending) = app.snapshot.pending.clone() {
         return modal_key(app, &pending, key);
@@ -176,6 +186,10 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> Option<AgentCommand> {
                 app.flash = Some(msg);
                 None
             }
+            slash::SlashOutcome::PickSession => {
+                open_picker(app);
+                None
+            }
             slash::SlashOutcome::Quit => {
                 app.should_quit = true;
                 None
@@ -199,6 +213,48 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> Option<AgentCommand> {
 
     app.editor.key(key);
     None
+}
+
+/// Bare /resume: load the session list and open the picker overlay (or
+/// flash why there is nothing to pick).
+fn open_picker(app: &mut AppState) {
+    let Some(dir) = app.sessions_dir.clone() else {
+        app.flash = Some("session persistence is disabled".to_string());
+        return;
+    };
+    let mut sessions = mini_core::session_store::list(&dir);
+    if sessions.is_empty() {
+        app.flash = Some("no saved sessions for this project".to_string());
+        return;
+    }
+    sessions.truncate(PICKER_MAX);
+    app.picker = Some(SessionPicker { sessions, selected: 0 });
+}
+
+/// Keys while the /resume picker is open. Everything not bound is swallowed
+/// so typing can't leak into the editor underneath.
+fn picker_key(app: &mut AppState, key: KeyEvent) -> Option<AgentCommand> {
+    let picker = app.picker.as_mut().expect("caller checked picker.is_some()");
+    match key.code {
+        KeyCode::Up => {
+            picker.selected = picker.selected.saturating_sub(1);
+            None
+        }
+        KeyCode::Down => {
+            picker.selected = (picker.selected + 1).min(picker.sessions.len() - 1);
+            None
+        }
+        KeyCode::Enter => {
+            let id = picker.sessions[picker.selected].id.clone();
+            app.picker = None;
+            Some(AgentCommand::ResumeSession { id })
+        }
+        KeyCode::Esc => {
+            app.picker = None;
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Keys while an approval or question modal is showing.
@@ -509,6 +565,86 @@ mod tests {
         ));
     }
 
+    fn meta(id: &str) -> mini_core::SessionMeta {
+        mini_core::SessionMeta {
+            id: id.to_string(),
+            created_unix: 1,
+            updated_unix: 1,
+            cwd: "/tmp".into(),
+            model: "m".into(),
+            mode: "build".into(),
+            preview: "hello".into(),
+            message_count: 2,
+            usage_total: mini_core::TokenUsage::default(),
+        }
+    }
+
+    #[test]
+    fn bare_resume_without_store_flashes() {
+        let mut app = app(); // sessions_dir: None
+        type_str(&mut app, "/resume");
+        assert!(handle_key(&mut app, key(KeyCode::Enter)).is_none());
+        assert_eq!(app.flash.as_deref(), Some("session persistence is disabled"));
+        assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn bare_resume_with_empty_store_flashes() {
+        let dir = std::env::temp_dir().join("mini-tui-empty-session-store-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut app = app();
+        app.sessions_dir = Some(dir);
+        type_str(&mut app, "/resume");
+        assert!(handle_key(&mut app, key(KeyCode::Enter)).is_none());
+        assert_eq!(app.flash.as_deref(), Some("no saved sessions for this project"));
+        assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn resume_with_id_sends_resume_command() {
+        let mut app = app();
+        type_str(&mut app, "/resume 20260609-1200");
+        let cmd = handle_key(&mut app, key(KeyCode::Enter));
+        assert!(matches!(
+            cmd,
+            Some(AgentCommand::ResumeSession { id }) if id == "20260609-1200"
+        ));
+    }
+
+    #[test]
+    fn picker_keys_navigate_select_and_close() {
+        let mut app = app();
+        app.picker = Some(SessionPicker {
+            sessions: vec![meta("id-aaa"), meta("id-bbb")],
+            selected: 0,
+        });
+
+        // Up clamps at the top; Down clamps at the bottom.
+        assert!(handle_key(&mut app, key(KeyCode::Up)).is_none());
+        assert_eq!(app.picker.as_ref().unwrap().selected, 0);
+        assert!(handle_key(&mut app, key(KeyCode::Down)).is_none());
+        assert!(handle_key(&mut app, key(KeyCode::Down)).is_none());
+        assert_eq!(app.picker.as_ref().unwrap().selected, 1);
+
+        // Typing is swallowed, never leaks into the editor.
+        assert!(handle_key(&mut app, key(KeyCode::Char('x'))).is_none());
+        assert!(app.editor.is_empty());
+
+        // Enter resumes the selected session and closes the picker.
+        let cmd = handle_key(&mut app, key(KeyCode::Enter));
+        assert!(matches!(cmd, Some(AgentCommand::ResumeSession { id }) if id == "id-bbb"));
+        assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn picker_esc_closes_without_sending() {
+        let mut app = app();
+        app.snapshot.turn_active = true; // Esc must NOT cancel the turn here
+        app.picker = Some(SessionPicker { sessions: vec![meta("id-aaa")], selected: 0 });
+        assert!(handle_key(&mut app, key(KeyCode::Esc)).is_none());
+        assert!(app.picker.is_none());
+    }
+
     #[test]
     fn double_ctrl_c_quits() {
         let mut app = app();
@@ -539,7 +675,7 @@ mod tests {
     fn shift_tab_cycles_mode() {
         let mut app = AppState::new(
             SessionSnapshot::default(),
-            TuiOptions { modes: vec!["build".into(), "plan".into()] },
+            TuiOptions { modes: vec!["build".into(), "plan".into()], ..Default::default() },
         );
         app.snapshot.mode = "build".into();
         let cmd = handle_key(&mut app, key(KeyCode::BackTab));

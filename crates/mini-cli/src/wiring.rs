@@ -25,6 +25,8 @@ pub struct Session {
     pub search: Option<Arc<SearchIndex>>,
     /// Mode names, for the TUI's Shift+Tab cycle.
     pub modes: Vec<String>,
+    /// Session store directory (for the TUI's /resume picker).
+    pub sessions_dir: Option<std::path::PathBuf>,
 }
 
 pub struct WiringOptions {
@@ -35,6 +37,8 @@ pub struct WiringOptions {
     pub cache_dir: Option<std::path::PathBuf>,
     /// Working directory for the agent; None = the process cwd.
     pub cwd: Option<std::path::PathBuf>,
+    /// Session persistence dir; None = off (headless runs, tests).
+    pub sessions_dir: Option<std::path::PathBuf>,
 }
 
 pub fn build_session(
@@ -109,6 +113,10 @@ pub fn build_session(
         other => bail!("unknown subagent strategy '{other}' (known: one_shot, supervised)"),
     };
 
+    // Set AFTER the spawner cloned agent_config: subagent base configs never
+    // see the store (the runner's depth guard is the backstop).
+    agent_config.sessions_dir = opts.sessions_dir.clone();
+
     // --- tools ---------------------------------------------------------------
     let tools = builtin_tools(search.clone(), Some((strategy, spawner)));
 
@@ -148,5 +156,10 @@ pub fn build_session(
         .build()
         .context("building agent")?;
 
-    Ok(Session { handle: agent.spawn(), search, modes: mode_names })
+    Ok(Session {
+        handle: agent.spawn(),
+        search,
+        modes: mode_names,
+        sessions_dir: opts.sessions_dir,
+    })
 }

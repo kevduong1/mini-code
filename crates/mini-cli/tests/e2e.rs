@@ -113,6 +113,7 @@ fn opts(cwd: &std::path::Path) -> WiringOptions {
         no_index: true, // walkdir fallback: keep e2e fast and hermetic
         cache_dir: None,
         cwd: Some(cwd.to_path_buf()),
+        sessions_dir: None,
     }
 }
 
@@ -375,4 +376,81 @@ async fn new_session_through_real_stack() {
     }
 
     session.handle.shutdown().await.unwrap();
+}
+
+/// Session persistence over the wire: a session saved by one process-worth
+/// of wiring is resumed by a second, and the follow-up request replays the
+/// restored conversation. Also proves the wiring plumb (sessions_dir set
+/// AFTER the spawner, so only the depth-0 agent persists).
+#[tokio::test]
+async fn save_and_resume_through_real_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let with_store = |cwd: &std::path::Path| WiringOptions {
+        sessions_dir: Some(store.path().to_path_buf()),
+        ..opts(cwd)
+    };
+
+    let (base_url, bodies) = sse_server(vec![
+        sse(&[text_chunk("first answer"), finish_chunk("stop")]),
+        sse(&[text_chunk("resumed answer"), finish_chunk("stop")]),
+    ])
+    .await;
+
+    // "Process" A: one turn, then a clean shutdown (which awaits the runner,
+    // so the autosave is on disk before B looks).
+    let session_a =
+        wiring::build_session(&Config::default(), profile(&base_url), with_store(dir.path()))
+            .unwrap();
+    session_a
+        .handle
+        .run_to_completion("remember me".into(), CancellationToken::new())
+        .await
+        .unwrap();
+    session_a.handle.shutdown().await.unwrap();
+
+    let saved = mini_core::session_store::latest(store.path()).expect("autosaved session");
+    assert_eq!(saved.preview, "remember me");
+
+    // "Process" B: resume by id, then ask a follow-up.
+    let session_b =
+        wiring::build_session(&Config::default(), profile(&base_url), with_store(dir.path()))
+            .unwrap();
+    session_b
+        .handle
+        .commands
+        .send(mini_core::AgentCommand::ResumeSession { id: saved.id.clone() })
+        .await
+        .unwrap();
+    let outcome = session_b
+        .handle
+        .run_to_completion("do you remember?".into(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.final_text, "resumed answer");
+
+    {
+        let captured = bodies.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        let body: serde_json::Value = serde_json::from_str(&captured[1]).unwrap();
+        let msgs = body["messages"].as_array().unwrap();
+        // system + restored user/assistant + the follow-up user message.
+        assert_eq!(msgs.len(), 4, "{msgs:?}");
+        assert!(captured[1].contains("remember me"), "{}", captured[1]);
+        assert!(captured[1].contains("first answer"), "{}", captured[1]);
+    }
+
+    // The render state was restored too, and B kept the SAME session id.
+    let snap = session_b.handle.snapshot().await;
+    assert!(
+        snap.transcript.iter().any(|c| matches!(
+            c,
+            mini_core::TranscriptCell::User { text } if text == "remember me"
+        )),
+        "{:?}",
+        snap.transcript
+    );
+    session_b.handle.shutdown().await.unwrap();
+    let sessions = mini_core::session_store::list(store.path());
+    assert_eq!(sessions.len(), 1, "resume must continue the same session file");
 }

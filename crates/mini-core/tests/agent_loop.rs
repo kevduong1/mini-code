@@ -648,7 +648,7 @@ async fn non_native_tools_are_listed_in_the_prompt() {
     let requests = provider.requests();
     assert!(requests[0].tools.is_empty(), "payload must not advertise tools");
     let system = &requests[0].system;
-    assert!(system.contains("- echo(text): Echo the input text."), "{system}");
+    assert!(system.contains("- echo {text}: Echo the input text."), "{system}");
     assert!(system.contains("<tool_call>"), "{system}");
 }
 
@@ -1168,6 +1168,293 @@ async fn auto_compact_fires_mid_turn_between_hops() {
     // The protected tail (assistant tool call + its result) survived.
     assert!(matches!(&msgs[1], Message::Assistant { tool_calls, .. } if !tool_calls.is_empty()));
     assert!(matches!(&msgs[2], Message::Tool { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// Session persistence + /resume
+// ---------------------------------------------------------------------------
+
+/// Session json files in `dir` (the store writes after TurnFinished is
+/// broadcast, so tests poll instead of asserting immediately).
+fn session_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<_> = entries
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            (p.extension().and_then(|x| x.to_str()) == Some("json")).then_some(p)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+async fn wait_for_session_files(dir: &std::path::Path, n: usize) -> Vec<std::path::PathBuf> {
+    for _ in 0..1000 {
+        let files = session_files(dir);
+        if files.len() >= n {
+            return files;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("expected {n} session file(s) in {}, found {:?}", dir.display(), session_files(dir));
+}
+
+#[tokio::test(start_paused = true)]
+async fn turn_end_autosaves_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().to_path_buf();
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("hello back");
+
+    let handle = build_agent_with(provider, ToolRegistry::new(), |b| {
+        let sessions = sessions.clone();
+        *b = std::mem::take(b).config_patch(move |c| c.sessions_dir = Some(sessions));
+    });
+    drive_turn(&handle, "hello there").await;
+
+    let files = wait_for_session_files(&sessions, 1).await;
+    assert_eq!(files.len(), 1, "{files:?}");
+    let saved: mini_core::SavedSession =
+        serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+    assert_eq!(saved.meta.preview, "hello there");
+    assert_eq!(saved.meta.mode, "build");
+    assert_eq!(saved.messages.len(), 2, "{:?}", saved.messages);
+    assert!(matches!(&saved.messages[0], Message::User { content } if content == "hello there"));
+    assert!(
+        matches!(&saved.messages[1], Message::Assistant { content, .. } if content == "hello back")
+    );
+    assert!(matches!(
+        &saved.snapshot.transcript[0],
+        TranscriptCell::User { text } if text == "hello there"
+    ));
+    assert_eq!(files[0].file_name().unwrap().to_str().unwrap(), format!("{}.json", saved.meta.id));
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_restores_transcript_and_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().to_path_buf();
+
+    // Session A: one turn, then shut down.
+    let provider_a = Arc::new(StubProvider::new());
+    provider_a.push_text("reply A");
+    let handle_a = build_agent_with(provider_a, ToolRegistry::new(), |b| {
+        let sessions = sessions.clone();
+        *b = std::mem::take(b).config_patch(move |c| c.sessions_dir = Some(sessions));
+    });
+    drive_turn(&handle_a, "remember me").await;
+    let files = wait_for_session_files(&sessions, 1).await;
+    let saved: mini_core::SavedSession =
+        serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+    handle_a.shutdown().await.unwrap();
+
+    // Session B: resume A by id PREFIX, then run a follow-up turn.
+    let provider_b = Arc::new(StubProvider::new());
+    provider_b.push_text("reply B");
+    let handle_b = build_agent_with(provider_b.clone(), ToolRegistry::new(), |b| {
+        let sessions = sessions.clone();
+        *b = std::mem::take(b).config_patch(move |c| c.sessions_dir = Some(sessions));
+    });
+    let prefix = &saved.meta.id[..saved.meta.id.len() - 2];
+    let mut rx = handle_b.subscribe();
+    handle_b
+        .commands
+        .send(AgentCommand::ResumeSession { id: prefix.to_string() })
+        .await
+        .unwrap();
+    let ev = next_matching(&mut rx, |e| matches!(e, AgentEvent::SessionResumed { .. })).await;
+    let AgentEvent::SessionResumed { id, transcript, .. } = ev else { unreachable!() };
+    assert_eq!(id, saved.meta.id);
+    assert!(matches!(&transcript[0], TranscriptCell::User { text } if text == "remember me"));
+
+    // The handle snapshot was replaced by the same fold.
+    let snap = handle_b.snapshot().await;
+    assert!(matches!(&snap.transcript[0], TranscriptCell::User { text } if text == "remember me"));
+    assert!(matches!(
+        snap.transcript.last(),
+        Some(TranscriptCell::Notice { text }) if text == &format!("session {} resumed", saved.meta.id)
+    ));
+
+    // The next turn's request replays the RESTORED model transcript.
+    drive_turn(&handle_b, "do you remember?").await;
+    let requests = provider_b.requests();
+    let msgs = &requests[0].messages;
+    assert_eq!(msgs.len(), 3, "{msgs:?}");
+    assert!(matches!(&msgs[0], Message::User { content } if content == "remember me"));
+    assert!(matches!(&msgs[1], Message::Assistant { content, .. } if content == "reply A"));
+    assert!(matches!(&msgs[2], Message::User { content } if content == "do you remember?"));
+
+    // The follow-up turn autosaved into the SAME session file (same id).
+    let files = session_files(&sessions);
+    assert_eq!(files.len(), 1, "resume must continue the same id: {files:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_unknown_id_notices_and_keeps_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().to_path_buf();
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("hi");
+
+    let handle = build_agent_with(provider.clone(), ToolRegistry::new(), |b| {
+        let sessions = sessions.clone();
+        *b = std::mem::take(b).config_patch(move |c| c.sessions_dir = Some(sessions));
+    });
+    drive_turn(&handle, "first").await;
+
+    let mut rx = handle.subscribe();
+    handle
+        .commands
+        .send(AgentCommand::ResumeSession { id: "zzz".to_string() })
+        .await
+        .unwrap();
+    let ev = next_matching(&mut rx, |e| matches!(e, AgentEvent::Notice { .. })).await;
+    let AgentEvent::Notice { text } = ev else { unreachable!() };
+    assert!(text.contains("no saved session matching 'zzz'"), "{text}");
+
+    // The current transcript is untouched: the next turn still replays it.
+    provider.push_text("second reply");
+    drive_turn(&handle, "second").await;
+    let requests = provider.requests();
+    assert!(
+        matches!(&requests[1].messages[0], Message::User { content } if content == "first"),
+        "{:?}",
+        requests[1].messages
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_mid_turn_is_refused_with_notice() {
+    let provider = Arc::new(StubProvider::new());
+    provider.push_script(echo_call_script("x"));
+    provider.push_text("after tool");
+
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().to_path_buf();
+    let log: CallLog = Arc::default();
+    let handle = build_agent_with(provider, registry_with(&[echo_tool(log)]), |b| {
+        let sessions = sessions.clone();
+        *b = std::mem::take(b)
+            .permissions(Arc::new(AskAlways))
+            .config_patch(move |c| c.sessions_dir = Some(sessions));
+    });
+
+    let mut rx = handle.subscribe();
+    handle.commands.send(AgentCommand::UserMessage { text: "go".into() }).await.unwrap();
+    let ev = next_matching(&mut rx, |e| matches!(e, AgentEvent::ApprovalRequested { .. })).await;
+    let AgentEvent::ApprovalRequested { id, .. } = ev else { unreachable!() };
+
+    handle
+        .commands
+        .send(AgentCommand::ResumeSession { id: "whatever".to_string() })
+        .await
+        .unwrap();
+    handle
+        .commands
+        .send(AgentCommand::Approve { id, decision: ApprovalDecision::Approve })
+        .await
+        .unwrap();
+
+    let events = collect_until_turn_finished(&mut rx).await;
+    assert!(
+        events.iter().any(|e| matches!(
+            e, AgentEvent::Notice { text } if text.contains("a turn is running") && text.contains("/resume")
+        )),
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|e| matches!(e, AgentEvent::SessionResumed { .. })));
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_session_rotates_to_a_fresh_session_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().to_path_buf();
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("one");
+    provider.push_text("two");
+
+    let handle = build_agent_with(provider, ToolRegistry::new(), |b| {
+        let sessions = sessions.clone();
+        *b = std::mem::take(b).config_patch(move |c| c.sessions_dir = Some(sessions));
+    });
+    drive_turn(&handle, "first session").await;
+    wait_for_session_files(&sessions, 1).await;
+
+    let mut rx = handle.subscribe();
+    handle.commands.send(AgentCommand::NewSession).await.unwrap();
+    next_matching(&mut rx, |e| matches!(e, AgentEvent::SessionCleared)).await;
+
+    drive_turn(&handle, "second session").await;
+    let files = wait_for_session_files(&sessions, 2).await;
+    assert_eq!(files.len(), 2, "/new must start a new session file: {files:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_compact_persists_the_summarized_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().to_path_buf();
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("reply one");
+    provider.push_text("reply two");
+    provider.push_text("- did stuff"); // the summary call
+
+    let handle = build_agent_with(provider, ToolRegistry::new(), |b| {
+        let sessions = sessions.clone();
+        *b = std::mem::take(b).config_patch(move |c| {
+            c.context.protect_last_messages = 1;
+            c.sessions_dir = Some(sessions);
+        });
+    });
+    drive_turn(&handle, "turn one").await;
+    drive_turn(&handle, "turn two").await;
+
+    let mut rx = handle.subscribe();
+    handle.commands.send(AgentCommand::Compact).await.unwrap();
+    next_matching(&mut rx, |e| matches!(e, AgentEvent::Compacted { .. })).await;
+
+    // The saved messages contain the summary head — proof the persisted
+    // model transcript is the real one (not derivable from events).
+    let summary_saved = async {
+        loop {
+            let files = session_files(&sessions);
+            if let Some(file) = files.first()
+                && let Ok(saved) =
+                    serde_json::from_slice::<mini_core::SavedSession>(&std::fs::read(file).unwrap())
+                && matches!(&saved.messages[0], Message::User { content }
+                    if content.starts_with("[Conversation summary]"))
+            {
+                return saved;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let saved = tokio::time::timeout(Duration::from_secs(5), summary_saved)
+        .await
+        .expect("compacted transcript was never persisted");
+    // Preview still shows the original first user message (render history).
+    assert_eq!(saved.meta.preview, "turn one");
+}
+
+#[tokio::test(start_paused = true)]
+async fn subagent_depth_never_persists() {
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().to_path_buf();
+    let provider = Arc::new(StubProvider::new());
+    provider.push_text("hi");
+
+    let handle = build_agent_with(provider, ToolRegistry::new(), |b| {
+        let sessions = sessions.clone();
+        *b = std::mem::take(b).config_patch(move |c| {
+            c.depth = 1; // a subagent clone of the main config
+            c.sessions_dir = Some(sessions);
+        });
+    });
+    drive_turn(&handle, "subagent task").await;
+    // Give any (buggy) save a chance to land before asserting.
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(session_files(&sessions).is_empty(), "subagents must never persist");
 }
 
 #[tokio::test(start_paused = true)]

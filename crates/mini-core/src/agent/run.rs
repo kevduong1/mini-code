@@ -59,7 +59,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use tokio::sync::mpsc;
@@ -77,6 +77,7 @@ use crate::mode::{Asker, GateDecision, Mode, ModeCtx, ModeRegistry, ModeTransiti
 use crate::permission::{PermissionDecision, PermissionPolicy, PolicyCtx};
 use crate::protocol::{AgentEvent, ApprovalDecision, ApprovalId, TurnEndReason, TurnId};
 use crate::provider::{CompletionRequest, DeltaStream, Provider, ProviderError, StreamDelta};
+use crate::session_store::{self, SavedSession, SessionMeta};
 use crate::tool::{ToolCtx, ToolEffect, ToolRegistry, ToolSpec};
 use crate::types::{FinishReason, Message, TokenUsage, ToolCall};
 
@@ -121,7 +122,16 @@ pub(crate) async fn runner_task(parts: RunnerParts) {
         queued: VecDeque::new(),
         last_prompt_tokens: 0,
         compact_pending: false,
+        session_id: None,
+        session_created_unix: now_unix(),
+        persist_warned: false,
     };
+    // Persistence is the MAIN agent's concern: subagents share the dir via
+    // the cloned AgentConfig but must never write session files.
+    if runner.config.depth == 0 {
+        runner.session_id =
+            runner.config.sessions_dir.as_deref().map(session_store::generate_id);
+    }
 
     runner.sink.emit(AgentEvent::SessionReady {
         model: runner.config.profile.model.clone(),
@@ -145,6 +155,9 @@ pub(crate) async fn runner_task(parts: RunnerParts) {
                 // Belt and braces: every turn-end path must leave no stale
                 // turn token behind (finish_cancelled also clears it).
                 *runner.shared.turn_cancel.lock().expect("turn_cancel lock") = None;
+                // Autosave at every turn end (Completed/Cancelled/MaxTurns/
+                // Error alike) — failures Notice, never brick the session.
+                runner.persist();
                 if matches!(flow, TurnFlow::Shutdown) {
                     return;
                 }
@@ -157,9 +170,13 @@ pub(crate) async fn runner_task(parts: RunnerParts) {
                 let cancel = runner.session_cancel.child_token();
                 *runner.shared.turn_cancel.lock().expect("turn_cancel lock") =
                     Some(cancel.clone());
-                runner.compact(&cancel, true).await;
+                if runner.compact(&cancel, true).await {
+                    // The model transcript changed without a turn ending.
+                    runner.persist();
+                }
                 *runner.shared.turn_cancel.lock().expect("turn_cancel lock") = None;
             }
+            RunnerMsg::ResumeSession(id) => runner.apply_resume(id),
             RunnerMsg::Shutdown => return,
         }
     }
@@ -209,6 +226,12 @@ struct Runner {
     last_prompt_tokens: u32,
     /// A /compact arrived mid-turn; apply at the next hop boundary.
     compact_pending: bool,
+    /// Some when session persistence is on (sessions_dir set AND depth 0).
+    session_id: Option<String>,
+    /// Stable across autosaves; adopted from the file on resume.
+    session_created_unix: u64,
+    /// First save failure emitted a Notice; later ones only tracing::warn.
+    persist_warned: bool,
 }
 
 impl Runner {
@@ -699,6 +722,9 @@ impl Runner {
                     text: "a turn is running; cancel it first (Esc), then /new".to_string(),
                 }),
                 Ok(RunnerMsg::Compact) => self.compact_pending = true,
+                Ok(RunnerMsg::ResumeSession(_)) => self.sink.emit(AgentEvent::Notice {
+                    text: "a turn is running; cancel it first (Esc), then /resume".to_string(),
+                }),
                 Ok(RunnerMsg::Shutdown) => return true,
                 Err(TryRecvError::Empty) => return false,
                 Err(TryRecvError::Disconnected) => return true,
@@ -713,6 +739,104 @@ impl Runner {
         self.last_prompt_tokens = 0;
         self.compact_pending = false;
         self.sink.emit(AgentEvent::SessionCleared);
+        // /new starts a NEW saved session; the old one keeps its last
+        // autosave. No file is written until the new session's first turn.
+        if self.session_id.is_some() {
+            let dir = self.config.sessions_dir.as_deref().expect("session_id implies dir");
+            self.session_id = Some(session_store::generate_id(dir));
+            self.session_created_unix = now_unix();
+        }
+    }
+
+    /// Autosave the session (both transcript halves + metadata). Failures
+    /// Notice once, then only tracing::warn — persistence must never brick
+    /// the session.
+    fn persist(&mut self) {
+        let Some(id) = self.session_id.clone() else { return };
+        let Some(dir) = self.config.sessions_dir.clone() else { return };
+        if self.transcript.is_empty() {
+            return; // never write empty husks (fresh /new, startup)
+        }
+        let snapshot = self.shared.snap.lock().expect("snap lock").clone();
+        // Preview from the RENDER transcript: it keeps the real first user
+        // message even after compaction rewrites the model transcript.
+        let preview = snapshot
+            .transcript
+            .iter()
+            .find_map(|c| match c {
+                crate::protocol::TranscriptCell::User { text } => {
+                    Some(session_store::preview_of(text))
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let saved = SavedSession {
+            version: session_store::FORMAT_VERSION,
+            meta: SessionMeta {
+                id,
+                created_unix: self.session_created_unix,
+                updated_unix: now_unix(),
+                cwd: self.config.cwd.display().to_string(),
+                model: self.config.profile.model.clone(),
+                mode: self.mode_name.clone(),
+                preview,
+                message_count: self.transcript.len(),
+                usage_total: snapshot.usage_total,
+            },
+            messages: self.transcript.messages().to_vec(),
+            snapshot,
+        };
+        if let Err(e) = session_store::save(&dir, &saved) {
+            if self.persist_warned {
+                tracing::warn!(error = %e, "session autosave failed");
+            } else {
+                self.persist_warned = true;
+                self.sink.emit(AgentEvent::Notice {
+                    text: format!("failed to save session: {e}; continuing without persistence"),
+                });
+            }
+        }
+    }
+
+    /// Replace the session with a saved one (idle only, like /new). Every
+    /// failure leaves the current session untouched and Notices.
+    fn apply_resume(&mut self, id: String) {
+        let dir = match (&self.config.sessions_dir, self.config.depth) {
+            (Some(dir), 0) => dir.clone(),
+            _ => {
+                self.sink.emit(AgentEvent::Notice {
+                    text: "session persistence is disabled".to_string(),
+                });
+                return;
+            }
+        };
+        let saved = match session_store::resolve(&dir, &id)
+            .and_then(|full| session_store::load(&dir, &full))
+        {
+            Ok(saved) => saved,
+            Err(e) => {
+                self.sink.emit(AgentEvent::Notice { text: e.to_string() });
+                return;
+            }
+        };
+        // Last save of the session we're switching away from.
+        self.persist();
+        *self.transcript.messages_mut() = saved.messages;
+        self.last_prompt_tokens = 0;
+        self.compact_pending = false;
+        self.session_id = Some(saved.meta.id.clone());
+        self.session_created_unix = saved.meta.created_unix;
+        if saved.meta.mode != self.mode_name {
+            // Registry-validated; unknown modes Notice and keep the current.
+            self.apply_set_mode(saved.meta.mode.clone());
+        }
+        self.sink.emit(AgentEvent::SessionResumed {
+            id: saved.meta.id,
+            transcript: saved.snapshot.transcript,
+            usage_total: saved.snapshot.usage_total,
+        });
+        // Bump updated_unix so the resumed session sorts to the top.
+        self.persist();
     }
 
     /// Replace older transcript messages with a model-written summary.
@@ -810,6 +934,10 @@ impl Runner {
     }
 }
 
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
 fn effect_of(tools: &ToolRegistry, call: &ToolCall) -> ToolEffect {
     // Unknown tools default to ReadOnly: they never execute anyway (dispatch
     // answers with a corrective "Unknown tool" message).
@@ -817,7 +945,7 @@ fn effect_of(tools: &ToolRegistry, call: &ToolCall) -> ToolEffect {
 }
 
 /// Generated tool list for `native_tools=false` profiles. Exactly
-/// `tools + 3` lines: a header, one `- name(param, param?): description`
+/// `tools + 3` lines: a header, one `- name {param, param?}: description`
 /// line per tool, and two lines of call-format instruction.
 fn prompt_tool_list(tools: &ToolRegistry) -> String {
     let mut out = String::from("Tools:\n");
@@ -846,7 +974,10 @@ fn prompt_tool_list(tools: &ToolRegistry) -> String {
                     .join(", ")
             })
             .unwrap_or_default();
-        out.push_str(&format!("- {}({}): {}\n", spec.name, params, spec.description));
+        // Braces, not parens: a `name(arg, arg)` signature reads as a callable
+        // and nudges weak models toward pythonic `name(arg=...)` calls that no
+        // extractor parses; `name {arg, arg}` reads as the JSON arg-set instead.
+        out.push_str(&format!("- {} {{{}}}: {}\n", spec.name, params, spec.description));
     }
     out.push_str(
         "To call a tool reply with exactly: <tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>\n",

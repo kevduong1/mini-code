@@ -38,6 +38,7 @@ pub mod policies;
 pub mod prompt;
 pub mod protocol;
 pub mod provider;
+pub mod session_store;
 pub mod slash;
 pub mod subagent;
 pub mod subagents;
@@ -60,6 +61,7 @@ pub use protocol::{
 pub use provider::{
     CompletionRequest, DeltaStream, Provider, ProviderError, StreamDelta, ToolCallDelta,
 };
+pub use session_store::{SavedSession, SessionMeta, StoreError};
 pub use subagent::{
     AgentSpawner, SubagentCtx, SubagentError, SubagentOutcome, SubagentStrategy, forward_events,
 };

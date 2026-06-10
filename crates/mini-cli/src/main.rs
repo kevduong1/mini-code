@@ -1,8 +1,9 @@
 //! mini-code: a coding agent harness tuned for small models.
 
+use anyhow::Context;
 use clap::Parser;
 use mini_cli::{cli, config_load, logging, wiring};
-use mini_core::TurnEndReason;
+use mini_core::{AgentCommand, TurnEndReason, session_store};
 use tokio_util::sync::CancellationToken;
 
 fn main() -> anyhow::Result<()> {
@@ -22,6 +23,17 @@ async fn run(cli: cli::Cli) -> anyhow::Result<()> {
     let profile = config_load::resolve_profile(&cfg, &cli)?;
     tracing::info!(model = %profile.model, base_url = %profile.base_url, "profile resolved");
 
+    if cli.resume.is_some() && cli.prompt.is_some() {
+        anyhow::bail!("--resume requires interactive mode (drop --prompt)");
+    }
+    // Headless one-shots don't persist (they would litter single-turn
+    // sessions, mirroring the yolo-for---prompt precedent below).
+    let sessions_dir = if cli.prompt.is_some() {
+        None
+    } else {
+        config_load::sessions_dir(&std::env::current_dir()?)
+    };
+
     let opts = wiring::WiringOptions {
         initial_mode: cli
             .mode
@@ -38,13 +50,33 @@ async fn run(cli: cli::Cli) -> anyhow::Result<()> {
         no_index: cli.no_index,
         cache_dir: cache,
         cwd: None,
+        sessions_dir: sessions_dir.clone(),
     };
     let session = wiring::build_session(&cfg, profile, opts)?;
+
+    // --resume: resolve before entering the alternate screen so a bad id is
+    // a friendly CLI error, then let the runner restore the session (the TUI
+    // folds the SessionResumed event whether it lands before or after its
+    // initial snapshot).
+    if let Some(resume) = &cli.resume {
+        let dir = sessions_dir
+            .as_ref()
+            .context("cannot resolve the session store (HOME unset)")?;
+        let id = match resume {
+            Some(prefix) => session_store::resolve(dir, prefix)
+                .with_context(|| format!("--resume {prefix}"))?,
+            None => session_store::latest(dir)
+                .map(|m| m.id)
+                .context("no saved sessions for this project")?,
+        };
+        session.handle.commands.send(AgentCommand::ResumeSession { id }).await?;
+    }
 
     let result = match &cli.prompt {
         Some(prompt) => headless(&session, prompt.clone()).await,
         None => mini_tui::run(session.handle.clone(), mini_tui::TuiOptions {
             modes: session.modes.clone(),
+            sessions_dir: session.sessions_dir.clone(),
         })
         .await
         .map_err(Into::into),

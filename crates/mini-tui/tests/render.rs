@@ -318,3 +318,50 @@ fn session_cleared_empties_rendered_transcript() {
     assert!(!screen.contains("old talk"), "cleared text still rendered:\n{screen}");
     assert!(screen.contains("session cleared"), "notice missing:\n{screen}");
 }
+
+#[test]
+fn resume_picker_modal_renders_sessions_with_selection() {
+    let mut app = app_with(vec![ready()]);
+    let meta = |id: &str, preview: &str| mini_core::SessionMeta {
+        id: id.to_string(),
+        created_unix: 1_780_963_200, // 2026-06-09 00:00 UTC
+        updated_unix: 1_780_963_200,
+        cwd: "/work".into(),
+        model: "qwen2.5-coder".into(),
+        mode: "build".into(),
+        preview: preview.to_string(),
+        message_count: 2,
+        usage_total: TokenUsage::default(),
+    };
+    app.picker = Some(mini_tui::app::SessionPicker {
+        sessions: vec![
+            meta("20260609-090000-aaaa", "fix the login bug"),
+            meta("20260608-100000-bbbb", "refactor the parser"),
+        ],
+        selected: 1,
+    });
+    let screen = render(&mut app, 80, 24);
+    assert!(screen.contains("resume session"), "picker title missing:\n{screen}");
+    assert!(screen.contains("2026-06-09 00:00"), "timestamp missing:\n{screen}");
+    assert!(screen.contains("fix the login bug"), "preview missing:\n{screen}");
+    assert!(screen.contains("refactor the parser"), "second row missing:\n{screen}");
+    assert!(screen.contains("20260609-090000-aaaa"), "id missing:\n{screen}");
+    assert!(screen.contains("enter resume"), "footer missing:\n{screen}");
+}
+
+#[test]
+fn session_resumed_replaces_rendered_transcript() {
+    let mut app = app_with(vec![
+        ready(),
+        AgentEvent::Notice { text: "before resume".into() },
+        AgentEvent::SessionResumed {
+            id: "20260609-090000-aaaa".into(),
+            transcript: vec![mini_core::TranscriptCell::User { text: "restored talk".into() }],
+            usage_total: TokenUsage::default(),
+        },
+    ]);
+    let screen = render(&mut app, 80, 24);
+    assert!(!screen.contains("before resume"), "old transcript still rendered:\n{screen}");
+    assert!(screen.contains("restored talk"), "restored cell missing:\n{screen}");
+    assert!(screen.contains("session 20260609-090000-aaaa resumed"), "notice missing:\n{screen}");
+}

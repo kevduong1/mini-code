@@ -93,6 +93,9 @@ pub struct AgentConfig {
     /// Subagent nesting depth (0 = main agent).
     pub depth: u8,
     pub max_subagent_depth: u8,
+    /// Where to persist sessions (see `session_store`). None = persistence
+    /// off (tests, embeds); subagents never persist regardless (depth > 0).
+    pub sessions_dir: Option<PathBuf>,
 }
 
 impl AgentConfig {
@@ -109,6 +112,7 @@ impl AgentConfig {
             agent_id: AgentId::main(),
             depth: 0,
             max_subagent_depth: 2,
+            sessions_dir: None,
         }
     }
 }

@@ -131,7 +131,7 @@ fn question_lines(app: &AppState, prompt: &str, options: &[String]) -> Vec<Line<
     lines
 }
 
-fn centered(screen: Rect, width: u16, height: u16) -> Rect {
+pub(super) fn centered(screen: Rect, width: u16, height: u16) -> Rect {
     let w = width.min(screen.width);
     let h = height.min(screen.height);
     Rect {

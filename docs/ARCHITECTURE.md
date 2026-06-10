@@ -77,7 +77,8 @@ mini-core/src/
     transcript.rs        # Transcript (Vec<Message> + estimates + snapshot())
     context.rs           # ContextPolicy (plain struct — auto-compact threshold + elide oldest tool outputs; NOT a trait)
     compact.rs           # compaction: cut_index + one-shot summary via Provider::complete (no hop-loop recursion)
-  slash.rs               # shared slash-command parsing (/new /compact /help /quit) for frontends
+  slash.rs               # shared slash-command parsing (/new /compact /resume /help /quit) for frontends
+  session_store.rs       # session persistence: one {id}.json per session (meta + model messages + snapshot)
 
 mini-provider-openai/src/
   lib.rs  client.rs      # POST {base_url}/chat/completions, retry/backoff (3x, pre-token only)
@@ -97,7 +98,7 @@ mini-tui/src/
   lib.rs                 # pub async fn run(handle: AgentHandle, opts: TuiOptions) -> Result<()>
   app.rs                 # AppState rebuilt purely from SessionEvent + snapshot()
   input.rs               # ratatui-textarea multiline editor + keymap → AgentCommand
-  view/                  # chat.rs, toolcall.rs, approval.rs, status.rs, thinking.rs
+  view/                  # chat.rs, toolcall.rs, approval.rs, picker.rs, status.rs, thinking.rs
 
 mini-cli/src/
   main.rs cli.rs config_load.rs   # figment layering
@@ -327,6 +328,8 @@ TurnFinished(MaxTurns) when hops exhausted.
 **Cancellation invariant (D2, kept verbatim):** `finish_cancelled` backfills a synthetic `Message::Tool { content: "[cancelled by user]" }` for every assistant `tool_call` lacking a result — the transcript is always a valid OpenAI conversation; the next request never 400s. Token hierarchy `session → turn → tool-call → subagent` via `CancellationToken::child_token()`; one `Cancel` tears down the whole tree (bash children die via `kill_on_drop` + process-group kill).
 
 **Error doctrine:** unknown tool, bad args, edit_file mismatch, tool timeout → *tool-result text* (corrective signal, model retries). Only transport failures surface as `Error` events.
+
+**Session persistence & resume (`session_store.rs`, added 2026-06-10).** When `AgentConfig::sessions_dir` is set AND `depth == 0` (subagents never persist), the runner autosaves the session after every turn end (all reasons), after idle `/compact`, and twice around a resume. Files live at `{sessions_dir}/{id}.json` (the CLI uses `~/.mini-code/project/{encoded-cwd}/sessions/`); ids are sortable `YYYYMMDD-HHMMSS-xxxx` (UTC + hash suffix, no uuid/chrono deps); writes are temp-file + rename. Each file is self-contained (`version` field, no index.json): metadata for the picker plus **both transcript halves** — the model-facing `Vec<Message>` is NOT derivable from events (compaction rewrites it silently), so it is saved alongside the render `SessionSnapshot`. Resume (`AgentCommand::ResumeSession { id }`, prefix-resolved; idle-only like `/new`, mid-turn → corrective Notice) restores the model transcript directly and emits `AgentEvent::SessionResumed { id, transcript, usage_total }` carrying the full render state, so the snapshot fold invariant holds for every live frontend; a resumed session continues the SAME id, while `/new` rotates to a fresh one. Persistence failures Notice once and never brick the session; bare `/resume` is `SlashOutcome::PickSession` (the TUI opens a picker over `session_store::list`), and `--resume [id]` does the same from the command line (latest when bare).
 
 ---
 
@@ -623,7 +626,7 @@ pub trait ToolCallExtractor: Send + Sync {
 }
 ```
 
-Native is just the first link — per profile reorderable/droppable: `NativeExtractor` (repair_json + id synthesis over `native_calls`), `XmlTagExtractor` (`<tool_call>{json}</tool_call>` Hermes/Qwen, plus `<function=name>` variant, tolerates unclosed final tag), `JsonBlockExtractor` (fenced ```json blocks — Qwen2.5-Coder's actual format — and bare `{"name":…,"arguments":…}` / `{"tool":…,"parameters":…}` objects). `known_tools` is the anti-hallucination guard: no registered name match → no execution. The winning extractor's name flows into `ToolCallPending.via` (debuggability, D3). **Experiment** = impl + push into the chain + profile `extractors = ["native","my_parser","json_block"]`.
+Native is just the first link — per profile reorderable/droppable: `NativeExtractor` (repair_json + id synthesis over `native_calls`), `XmlTagExtractor` (`<tool_call>{json}</tool_call>` Hermes/Qwen, plus `<function=name>` variant, tolerates unclosed final tag), `JsonBlockExtractor` (fenced ```json blocks — Qwen2.5-Coder's actual format — and bare `{"name":…,"arguments":…}` / `{"tool":…,"parameters":…}` objects). Opt-in (not in the default chain): `PythonicExtractor` (`tool(arg="…")` keyword-call syntax some models emit when tools are advertised as `name(param)` signatures; requires a known name + ≥1 `key=value`, so example code naming a tool isn't executed). `known_tools` is the anti-hallucination guard: no registered name match → no execution. The winning extractor's name flows into `ToolCallPending.via` (debuggability, D3). **Experiment** = impl + push into the chain + profile `extractors = ["native","my_parser","json_block"]`.
 
 ### 7d. Permission policies
 

@@ -22,6 +22,20 @@ pub fn cache_dir() -> Option<std::path::PathBuf> {
     directories::ProjectDirs::from("", "", "mini-code").map(|d| d.cache_dir().to_path_buf())
 }
 
+/// `~/.mini-code` — the session store root (a deliberate dotdir, NOT the
+/// `directories` config/cache paths, so saved sessions are easy to find).
+pub fn mini_code_home() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| std::path::PathBuf::from(h).join(".mini-code"))
+}
+
+/// `~/.mini-code/project/{encoded-cwd}/sessions` for one project dir.
+pub fn sessions_dir(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    mini_code_home()
+        .map(|h| h.join("project").join(mini_core::session_store::encode_cwd(cwd)).join("sessions"))
+}
+
 pub fn load(cli: &Cli) -> anyhow::Result<Config> {
     let mut fig = Figment::from(Serialized::defaults(Config::default()));
     if let Some(global) = global_config_path() {

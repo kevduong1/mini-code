@@ -5,6 +5,7 @@
 
 pub mod approval;
 pub mod chat;
+pub mod picker;
 pub mod status;
 pub mod toolcall;
 
@@ -40,6 +41,10 @@ pub fn draw(frame: &mut Frame, app: &mut AppState) {
     if let Some(pending) = app.snapshot.pending.clone() {
         approval::draw_modal(frame, area, app, &pending);
     }
+    // The /resume picker wins visually (it also owns the keyboard).
+    if let Some(picker) = &app.picker {
+        picker::draw(frame, area, picker);
+    }
 }
 
 /// The dim strip above the input bar: a live command hint while the input
@@ -54,12 +59,10 @@ fn banner_lines(app: &AppState) -> Vec<Line<'static>> {
     {
         let hits = slash::matching(token);
         if !hits.is_empty() {
-            let hint = hits
+            return hits
                 .iter()
-                .map(|c| format!("{} {}", c.usage, c.describe))
-                .collect::<Vec<_>>()
-                .join(" · ");
-            return vec![Line::styled(format!(" {hint}"), dim)];
+                .map(|c| Line::styled(format!(" {} {}", c.usage, c.describe), dim))
+                .collect();
         }
     }
     match &app.flash {

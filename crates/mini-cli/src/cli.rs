@@ -41,6 +41,11 @@ pub struct Cli {
     #[arg(long, short = 'p')]
     pub prompt: Option<String>,
 
+    /// Resume a saved session: bare = the latest for this project, or a
+    /// session id (a unique prefix works).
+    #[arg(long, value_name = "ID", num_args = 0..=1)]
+    pub resume: Option<Option<String>>,
+
     /// Extra config file (highest-precedence file layer).
     #[arg(long)]
     pub config: Option<std::path::PathBuf>,
